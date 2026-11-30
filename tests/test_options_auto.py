@@ -1,5 +1,5 @@
 """ETF卖put价差自动开仓：选合约、张数、扫描排序、平仓规则、下单符号、挂单同步。全部不联网。"""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -191,7 +191,7 @@ IWM = [_row(100, 2.0, 2.1, -0.5, root="IWM", iv=0.12), _row(92, 0.80, 0.83, -0.2
 
 @pytest.fixture
 def store(tmp_path, monkeypatch, open_session):
-    monkeypatch.setattr(oa, "regular_session", lambda *_: open_session)
+    monkeypatch.setattr(oa, "regular_session", lambda *_, **kw: open_session)
     monkeypatch.setattr(oa, "_FILE", str(tmp_path / "auto.json"))
     monkeypatch.setattr(oa, "_SCAN_LOG", str(tmp_path / "scan.json"))
     import src.options_shadow as osh
@@ -450,6 +450,29 @@ def _open_spy(client):
 
 def _legs(o):
     return {str(l.position_intent.value) for l in o.legs}
+
+
+def test_registered_half_day_guard_requires_new_quotes_before_resting_tp(store, monkeypatch):
+    from src import market_session as ms
+    c = RepriceClient()
+    _open_spy(c)
+    close = oa.ET.localize(datetime(2026, 10, 1, 13))
+    now = close + timedelta(minutes=5)
+    monkeypatch.setattr(ms, "utc_now", lambda: now)
+    c.get_clock = lambda: SimpleNamespace(timestamp=now, is_open=False, next_close=close+timedelta(days=1))
+    c.get_calendar = lambda _: [SimpleNamespace(date=now.date(), close=close.replace(tzinfo=None))]
+    monkeypatch.setattr(oa, "regular_session", ms.regular_session)
+    q = {leg: dict(row, quote_at=close) for leg, row in Q_HOLD.items()}
+    m = FakeMarket(ROWS, q)
+    r = oa.guard(client=c, market=m, now=now)
+    assert "两腿新报价" in r["status"] and len(c.orders) == 1
+    assert "last_check" not in oa._load()[0]
+    for quote in q.values():
+        quote["quote_at"] = now
+    oa.guard(client=c, market=m, now=now)
+    assert len(c.orders) == 2 and _legs(c.orders[-1]) == {"buy_to_close", "sell_to_close"}
+    oa.guard(client=c, market=m, now=now)
+    assert len(c.orders) == 2
 
 
 def test_tp_order_placed_from_next_day(store):

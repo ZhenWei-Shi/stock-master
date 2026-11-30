@@ -183,13 +183,19 @@ def check_all(market, today: date, path: str | None = None, *, session=None) -> 
         if session is not None and not session.active:
             return [session.reason]
     closed = []
+    skipped = 0
     for r in opened:
+        if session is not None and not session.permits_spread(r, q):
+            skipped += 1
+            continue
         upd = check_one(r, close_debit(q.get(r["short_sym"]), q.get(r["long_sym"])), today)
         if upd:
             r.update(upd)
             closed.append(f"{r['underlying']} {r['opened'][5:]} {upd['reason'][:2]}{upd['pnl']:+.2f}")
-    _save(rows, path)
-    return [f"影子持仓{len(opened) - len(closed)}笔" + (f"，平仓：{'，'.join(closed)}" if closed else "")]
+    if skipped < len(opened):
+        _save(rows, path)
+    return [f"影子持仓{len(opened) - len(closed)}笔" + (f"，平仓：{'，'.join(closed)}" if closed else "")
+            + (f"，{skipped}笔时段或两腿报价未确认" if skipped else "")]
 
 
 def calibration(rows: list, real: list) -> list:

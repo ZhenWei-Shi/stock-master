@@ -10,4 +10,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 @pytest.fixture
 def open_session():
-    return SimpleNamespace(active=True, reason="交易时段已结束")
+    session = SimpleNamespace(active=True, reason="交易时段已结束", late_start=None)
+    session.permits_spread = lambda trade, quotes: session.active
+    return session

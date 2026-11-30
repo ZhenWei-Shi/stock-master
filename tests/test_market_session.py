@@ -72,3 +72,30 @@ def test_fill_discovered_after_weekend_keeps_broker_date(status, order_key):
     client = NS(get_order_by_id=lambda _: NS(status="filled", filled_at=filled, filled_avg_price=.05))
     oa._sync_orders(client, [trade], date(2026, 11, 30))
     assert trade["closed"] == "2026-11-27"
+
+
+def test_early_close_guard_checks_calendar_and_both_leg_quotes(monkeypatch):
+    early = ms.ET.localize(datetime(2026, 11, 27, 13))
+    now = early + timedelta(minutes=5)
+    clock = NS(timestamp=now, is_open=False, next_close=now+timedelta(days=3))
+    period = NS(date=early.date(), close=early.replace(tzinfo=None))
+    client = NS(get_clock=lambda: clock, get_calendar=lambda _: [period])
+    monkeypatch.setattr(ms, "utc_now", lambda: now)
+    assert not ms.regular_session(client).active
+    tail = ms.regular_session(client, now.date(), option_guard=True)
+    assert tail.active and tail.close == early + timedelta(minutes=15)
+    trade = dict(underlying="TLT", short_sym="TLT261231P00080000", long_sym="TLT261231P00079000")
+    q = {trade[k]: dict(quote_at=now, bid=1., ask=1.1) for k in ("short_sym", "long_sym")}
+    assert tail.permits_spread(trade, q)
+    assert not tail.permits_spread(dict(trade, underlying="XYZ"), q)
+    assert not tail.permits_spread(dict(trade, long_sym="XYZ261231P00079000"), q)
+    for stamp in (early, now-timedelta(seconds=91), now+timedelta(seconds=1), None):
+        q[trade["long_sym"]]["quote_at"] = stamp
+        assert not tail.permits_spread(trade, q)
+    period.close += timedelta(hours=3)
+    assert not ms.regular_session(client, now.date(), option_guard=True).active
+    client.get_calendar = lambda _: []
+    assert not ms.regular_session(client, now.date(), option_guard=True).active
+    now = early + timedelta(minutes=15)
+    assert not tail.active
+    assert not ms.regular_session(client, now.date(), option_guard=True).active

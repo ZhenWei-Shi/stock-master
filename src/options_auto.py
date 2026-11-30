@@ -321,6 +321,7 @@ def _snap_row(sym: str, snap) -> dict | None:
     g = getattr(snap, "greeks", None)
     _, exp, _, k = parse_occ(sym)
     return {"symbol": sym, "expiry": exp, "strike": k,
+            "quote_at": getattr(q, "timestamp", None),
             "bid": float(q.bid_price or 0), "ask": float(q.ask_price or 0),
             "delta": getattr(g, "delta", None) if g else None,
             "iv": getattr(snap, "implied_volatility", None)}
@@ -489,6 +490,9 @@ def _check_exits(client, market, trades: list, today: date, sleep, session, dry_
         if not session.active:
             notes.append(session.reason)
             break
+        if not session.permits_spread(tr, q):
+            notes.append(f"{_label(tr)}：提前收盘尾段未确认合约资格或两腿新报价，跳过")
+            continue
         debit = close_debit(q.get(tr["short_sym"]), q.get(tr["long_sym"]))
         d = exit_decision(tr, debit, today, prior_breach=tr.get("stop_breach", False))
         tr["last_check"] = {"date": today.isoformat(), "close_debit": debit}
@@ -505,9 +509,9 @@ def _check_exits(client, market, trades: list, today: date, sleep, session, dry_
                 if tr["status"] == "open":
                     notes.append(f"{_label(tr)}：止盈挂单撤单未确认，本次不另下平仓单")
                 continue
-            if not session.active:
-                notes.append(session.reason)
-                break
+            if not session.permits_spread(tr, q):
+                notes.append(f"{_label(tr)}：撤单确认后时段或报价已过期，跳过")
+                continue
             o = _submit_mleg(client, [(tr["short_sym"], "buy", "BUY_TO_CLOSE"),
                                       (tr["long_sym"], "sell", "SELL_TO_CLOSE")], debit, tr["qty"])
             tr.update(status="pending_close", close_order_id=str(o.id), close_reason=d["reason"],
@@ -649,13 +653,13 @@ def reprice(client=None, now: datetime | None = None, sleep=None) -> dict:
     client = client or alpaca_client.paper_trading_client()
     if client is None:
         return {"msgs": [], "status": "未配置ALPACA密钥，跳过"}
-    session = regular_session(client, today)
+    session = regular_session(client, today, option_guard=True)
     if not session.active:
         return {"msgs": [], "status": session.reason}
     return _reprice(client, now, sleep, session)
 
 
-def _reprice(client, now, sleep, session):
+def _reprice(client, now, sleep, session, market=None):
     today = now.date()
     trades = _load()
     msgs = _sync_orders(client, trades, today)
@@ -683,17 +687,21 @@ def _reprice(client, now, sleep, session):
         oid = tr["open_order_id"]
         if _order_status(client.get_order_by_id(oid)) not in _WORKING:
             continue   # 部分成交等情况不动，留给_sync_orders
-        if not session.active:
-            notes.append(session.reason)
-            break
+        q = {}
+        if session.late_start is not None:
+            market = market or AlpacaMarket()
+            q = market.quotes([tr["short_sym"], tr["long_sym"]])
+        if not session.permits_spread(tr, q):
+            notes.append(f"{_label(tr)}：时段已结束或两腿尾段报价未确认，不改价")
+            continue
         st = _cancel_and_wait(client, oid, sleep)
         if st != "canceled":
             notes.append(f"{_label(tr)}：撤单后状态{st or '未知'}，本次不重挂")
             continue
-        if not session.active:
+        if not session.permits_spread(tr, q):
             msgs += _sync_orders(client, [tr], today)
-            notes.append(session.reason)
-            break
+            notes.append(f"{_label(tr)}：撤单确认后时段或报价已过期，跳过")
+            continue
         o = _submit_mleg(client, [(tr["short_sym"], "sell", "SELL_TO_OPEN"),
                                   (tr["long_sym"], "buy", "BUY_TO_OPEN")], -new, tr["qty"])
         tr.setdefault("reprices", []).append({"at": now.isoformat(timespec="seconds"), "from": cur,
@@ -713,10 +721,10 @@ def guard(client=None, market=None, now: datetime | None = None, sleep=None) -> 
     client = client or alpaca_client.paper_trading_client()
     if client is None:
         return {"msgs": [], "status": "未配置ALPACA密钥，跳过"}
-    session = regular_session(client, now.date())
+    session = regular_session(client, now.date(), option_guard=True)
     if not session.active:
         return {"msgs": [], "status": session.reason}
-    r = _reprice(client, now, sleep, session)
+    r = _reprice(client, now, sleep, session, market)
     notes = [] if r["status"] == "没有需要改价的挂单" else [r["status"]]
     trades = _load()
     market = market or AlpacaMarket()
