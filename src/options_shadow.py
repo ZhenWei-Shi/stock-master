@@ -35,6 +35,8 @@ _FILE = os.path.join(os.path.dirname(__file__), "..", "data", "options_shadow.js
 START = "2026-10-12"
 MIN_CLOSED = 120
 HAIRCUT = 0.02
+# NYSE Thanksgiving closure. Keep the original observation available for audit.
+EXCLUDED_OPEN_DATES = {"2026-11-26"}
 
 
 def _load(path: str | None = None) -> list:
@@ -55,7 +57,11 @@ def _save(rows: list, path: str | None = None):
 
 
 def has_open(path: str | None = None) -> bool:
-    return any(r["status"] == "open" for r in _load(path))
+    return any(r["status"] == "open" for r in _eligible(_load(path)))
+
+
+def _eligible(rows):
+    return [r for r in rows if r["opened"] not in EXCLUDED_OPEN_DATES]
 
 
 # ── 纯函数 ────────────────────────────────────────────────────
@@ -120,6 +126,7 @@ def _trading_days(a: str, b: str) -> int:
 
 
 def arm_stats(rows: list, arm: str) -> dict:
+    rows = _eligible(rows)
     closed = sorted((r for r in rows if r["arm"] == arm and r["status"] == "closed"), key=lambda r: (r["opened"], r["id"]))
     n = len(closed)
     if not n:
@@ -146,7 +153,7 @@ def verdict(s: dict) -> str:
 def open_daily(control: dict | None, scan: list, account_value: float, vix, today: date,
                path: str | None = None) -> list:
     """10:30调用：按今天的候选开影子仓位。返回说明。"""
-    if today.isoformat() < START:
+    if today.isoformat() < START or today.isoformat() in EXCLUDED_OPEN_DATES:
         return []
     if vix is not None and vix > VIX_MAX:
         return [f"影子：VIX {vix}>{VIX_MAX:g}，今天不开"]
@@ -163,16 +170,18 @@ def open_daily(control: dict | None, scan: list, account_value: float, vix, toda
     return notes or ["影子：今天没有合格价差"]
 
 
-def check_all(market, today: date, path: str | None = None) -> list:
+def check_all(market, today: date, path: str | None = None, *, session=None) -> list:
     """每次检查时点调用：一次批量取报价，按规则平掉该平的影子仓位。返回说明。"""
     rows = _load(path)
-    opened = [r for r in rows if r["status"] == "open"]
+    opened = [r for r in _eligible(rows) if r["status"] == "open"]
     if not opened:
         return []
     syms = sorted({s for r in opened for s in (r["short_sym"], r["long_sym"])})
     q = {}
     for i in range(0, len(syms), 100):
         q.update(market.quotes(syms[i:i + 100]))
+        if session is not None and not session.active:
+            return [session.reason]
     closed = []
     for r in opened:
         upd = check_one(r, close_debit(q.get(r["short_sym"]), q.get(r["long_sym"])), today)
@@ -185,6 +194,7 @@ def check_all(market, today: date, path: str | None = None) -> list:
 
 def calibration(rows: list, real: list) -> list:
     """影子 vs 真实同日同仓位开仓：真实成交收入 − 影子收入。"""
+    rows = _eligible(rows)
     out = []
     for t in real:
         if t.get("credit") is None or not t.get("submitted"):
@@ -200,6 +210,9 @@ def summarize(path: str | None = None) -> str:
     from .options_auto import _load as load_real
     rows = _load(path)
     lines = [f"卖put价差影子样本（{START}起，每天每仓位1笔，只记账）"]
+    excluded = len(rows) - len(_eligible(rows))
+    if excluded:
+        lines.append(f"  已排除休市日开仓样本{excluded}笔，原记录保留")
     for arm, name in (("control", "对照SPY"), ("scan", "扫描")):
         s = arm_stats(rows, arm)
         if not s["n"]:

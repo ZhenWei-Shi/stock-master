@@ -18,7 +18,8 @@ S_SHORT, S_LONG = SPY[0]["symbol"], SPY[1]["symbol"]          # 收入 2.80-2.36
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def store(tmp_path, monkeypatch, open_session):
+    monkeypatch.setattr(oa, "regular_session", lambda *_: open_session)
     monkeypatch.setattr(oa, "_FILE", str(tmp_path / "auto.json"))
     monkeypatch.setattr(oa, "_SCAN_LOG", str(tmp_path / "scan.json"))
     monkeypatch.setattr(osh, "_FILE", str(tmp_path / "shadow.json"))

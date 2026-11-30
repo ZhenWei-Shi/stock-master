@@ -190,7 +190,8 @@ IWM = [_row(100, 2.0, 2.1, -0.5, root="IWM", iv=0.12), _row(92, 0.80, 0.83, -0.2
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def store(tmp_path, monkeypatch, open_session):
+    monkeypatch.setattr(oa, "regular_session", lambda *_: open_session)
     monkeypatch.setattr(oa, "_FILE", str(tmp_path / "auto.json"))
     monkeypatch.setattr(oa, "_SCAN_LOG", str(tmp_path / "scan.json"))
     import src.options_shadow as osh
@@ -363,6 +364,27 @@ def test_reprice_cancels_and_resubmits_lower(store):
     assert {str(l.position_intent.value) for l in c.orders[1].legs} == {"sell_to_open", "buy_to_open"}
     assert tr["open_order_id"] == "o2" and tr["limit_credit"] == 0.42 and tr["planned_credit"] == 0.44
     assert tr["reprices"][0]["old_order"] == "o1" and "0.44→$0.42" in r["status"]
+
+
+def test_session_ends_while_cancel_pending(store, open_session):
+    c = RepriceClient(cancel_after_polls=1)
+    _pending_spy(c)
+    oa.reprice(client=c, now=_at(11, 5), sleep=lambda _: setattr(open_session, "active", False))
+    assert c.cancels == ["o1"] and len(c.orders) == 1
+    assert oa._load()[0]["status"] == "not_filled"
+
+
+def test_scan_crossing_close_does_not_place_order_or_create_sample(store, open_session):
+    class ClosingMarket(FakeMarket):
+        def put_chain(self, sym, spot, today):
+            open_session.active = False
+            return super().put_chain(sym, spot, today)
+    c = FakeClient()
+    result = oa.run(today=TODAY, client=c, market=ClosingMarket(ROWS))
+    assert open_session.reason in result["status"]
+    assert not c.orders and not oa._load(oa._SCAN_LOG)
+    from src import options_shadow
+    assert not options_shadow._load()
 
 
 def test_reprice_waits_and_stops_at_floor(store):
