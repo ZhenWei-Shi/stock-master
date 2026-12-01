@@ -1,0 +1,14 @@
+{
+  "id": "kline-breakout-volume-macd-v1",
+  "universe": "50 stocks registered in factor_lab_v1.toml; SPY only for the session calendar",
+  "as_of": "2026-11-30 after the New York close",
+  "history": [["2013-01-01", "2020-12-31"], ["2021-01-01", "2023-12-31"]],
+  "forward_start": "2026-11-30",
+  "rules": "A: split-consistent close strictly above prior 20 highs; B: A and volume at least 1.5 times prior 20 mean; C: B and MACD(12,26,9) histogram strictly positive",
+  "warmup": "120 consecutive positive-volume SPY sessions; EMA uses pandas adjust=False and resets after a missing session",
+  "outcome": "adjusted open t+6 / adjusted open t+1 - 1; both endpoints inside the research period; entry and exit need observed positive volume",
+  "controls": "A vs eligible, B vs A, C vs B; sample the same number without replacement, using legacy date-and-parent draw seed 20261130; also report exact expectation using parent mean",
+  "cost_bps": [10, 20],
+  "statistics": "Equal-weight within group, equal-weight per active date, separately by period. One-sided positive HAC(5) and Holm across three registered sampled comparisons; no automatic promotion. Cohorts overlap, these are not account returns.",
+  "missing": "No signal days counted separately. Incomplete outcome of any parent member excludes that comparison-date; never alter signal membership using a future price."
+}
