@@ -153,7 +153,8 @@ class _FakeAlpaca:
         return NS(status="accepted")
 
 
-def test_sync_alpaca_mirrors_local_book(tmp_path, monkeypatch):
+def test_sync_alpaca_mirrors_local_book(tmp_path, monkeypatch, open_session):
+    monkeypatch.setattr(mb, "regular_session", lambda *_: open_session)
     monkeypatch.setattr(pt, "_MOM", str(tmp_path / "mom.json"))
     pt.init_account(2000, mode="momentum")
     pt.open_position("MU", 0.7296, 1069.0, stop_loss=855.2, target=106900, strategy=mb.STRATEGY, mode="momentum")
@@ -183,7 +184,7 @@ def test_sync_alpaca_unconfigured(monkeypatch):
     assert mb.sync_alpaca() == []
 
 
-def test_alpaca_buy_falls_back_to_whole_shares():
+def test_alpaca_buy_falls_back_to_whole_shares(open_session):
     class C:
         def __init__(self):
             self.qty = []
@@ -195,6 +196,6 @@ def test_alpaca_buy_falls_back_to_whole_shares():
                 raise RuntimeError("asset AXTI is not fractionable")
             return NS(status="accepted")
     c = C()
-    assert "按整数股" in mb._alpaca_buy(c, "AXTI", 26.47) and c.qty == [26.47, 26.0]
+    assert "按整数股" in mb._alpaca_buy(c, "AXTI", 26.47, open_session) and c.qty == [26.47, 26.0]
     c = C()
-    assert "失败" in mb._alpaca_buy(c, "BIG", 0.73) and c.qty == [0.73]
+    assert "失败" in mb._alpaca_buy(c, "BIG", 0.73, open_session) and c.qty == [0.73]

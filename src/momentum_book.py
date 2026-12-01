@@ -38,6 +38,8 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 import pytz
 
+from .market_session import regular_session
+
 ET = pytz.timezone("America/New_York")
 _DATA = os.path.join(os.path.dirname(__file__), "..", "data")
 _LOGFILE = os.path.join(_DATA, "momentum_log.json")
@@ -122,7 +124,7 @@ def alpaca_diff(desired: dict, actual: dict) -> tuple:
     return sorted(t for t in actual if t not in desired),         {t: q for t, q in sorted(desired.items()) if t not in actual}
 
 
-def _alpaca_buy(client, t: str, q: float) -> str:
+def _alpaca_buy(client, t: str, q: float, session) -> str:
     """市价买入q股；零股被拒（小盘股常不支持零股）且≥1股时退回整数股。返回说明。"""
     from alpaca.trading.enums import OrderSide, TimeInForce
     from alpaca.trading.requests import MarketOrderRequest
@@ -135,8 +137,10 @@ def _alpaca_buy(client, t: str, q: float) -> str:
         return f"Alpaca：买入{t} {q:g}股已提交（{submit(q)}）"
     except Exception as e:
         whole = math.floor(q)
-        if whole < 1 or whole == q:
+        if whole < 1 or whole == q or "not fractionable" not in str(e).lower():
             return f"Alpaca：买入{t}失败：{str(e)[:120]}"
+    if not session.active:
+        return f"Alpaca：{session.reason}"
     try:
         return f"Alpaca：买入{t} {whole}股已提交（{submit(float(whole))}；不支持零股，按整数股，与本地账本略有差异）"
     except Exception as e:
@@ -157,6 +161,9 @@ def sync_alpaca(dry_run: bool = False, client=None) -> list:
     book = list_positions(MODE)
     if not (book.get("account") or {}).get("initial_value"):
         return []   # 账本读不到/未开始时不动Alpaca，避免把"读取失败"当成"应该清仓"
+    session = regular_session(client)
+    if not session.active:
+        return [f"Alpaca：{session.reason}"]
     desired = {p["ticker"]: p["shares"] for p in book.get("open", [])}
     actual = {p.symbol: float(p.qty) for p in client.get_all_positions() if _cls(p) == "us_equity"}
     sell, buy = alpaca_diff(desired, actual)
@@ -168,6 +175,8 @@ def sync_alpaca(dry_run: bool = False, client=None) -> list:
     sell = [t for t in sell if t not in pending]
     buy = {t: q for t, q in buy.items() if t not in pending}
     for t in sell:
+        if not session.active:
+            return out + [f"Alpaca：{session.reason}"]
         if dry_run:
             out.append(f"Alpaca[空跑]：会卖出{t} {actual[t]:g}股")
             continue
@@ -177,10 +186,12 @@ def sync_alpaca(dry_run: bool = False, client=None) -> list:
         except Exception as e:
             out.append(f"Alpaca：卖出{t}失败：{str(e)[:120]}")
     for t, q in buy.items():
+        if not session.active:
+            return out + [f"Alpaca：{session.reason}"]
         if dry_run:
             out.append(f"Alpaca[空跑]：会买入{t} {q:g}股")
             continue
-        out.append(_alpaca_buy(client, t, q))
+        out.append(_alpaca_buy(client, t, q, session))
     return out
 
 

@@ -65,6 +65,7 @@ from datetime import date, datetime, timedelta
 import pytz
 
 from . import alpaca_client
+from .market_session import regular_session
 from .alpaca_options import open_option_positions
 
 ET = pytz.timezone("America/New_York")
@@ -320,6 +321,7 @@ def _snap_row(sym: str, snap) -> dict | None:
     g = getattr(snap, "greeks", None)
     _, exp, _, k = parse_occ(sym)
     return {"symbol": sym, "expiry": exp, "strike": k,
+            "quote_at": getattr(q, "timestamp", None),
             "bid": float(q.bid_price or 0), "ask": float(q.ask_price or 0),
             "delta": getattr(g, "delta", None) if g else None,
             "iv": getattr(snap, "implied_volatility", None)}
@@ -402,12 +404,14 @@ def _sync_orders(client, trades: list, today: date) -> list:
             continue
         o = client.get_order_by_id(oid)
         st = _order_status(o)
+        filled = getattr(o, "filled_at", None)
+        fill_day = filled.astimezone(ET).date().isoformat() if filled else today.isoformat()
         px = abs(float(o.filled_avg_price)) if getattr(o, "filled_avg_price", None) else None
         tag = f"[{ARM_NAME[arm_of(tr)]}]"
         if tr["status"] == "open":   # 止盈挂单
             if st == "filled":
                 lim = tr.get("tp_limit", tp_limit(tr))
-                tr.update(status="closed", closed=today.isoformat(), close_order_id=oid,
+                tr.update(status="closed", closed=fill_day, close_order_id=oid,
                           close_reason=f"止盈挂单成交（限价借方${lim:.2f}）",
                           exit_debit=px if px is not None else lim)
                 tr["pnl"] = round((tr["credit"] - tr["exit_debit"]) * 100 * tr["qty"], 2)
@@ -417,13 +421,12 @@ def _sync_orders(client, trades: list, today: date) -> list:
                 tr.pop("tp_order_id", None)   # 收盘失效等，下次检查重挂
             continue
         if st == "filled" and tr["status"] == "pending_open":
-            filled = getattr(o, "filled_at", None)
             tr.update(status="open", credit=px if px is not None else tr["planned_credit"],
-                      opened=(filled.astimezone(ET).date() if filled else today).isoformat())
+                      opened=fill_day)
             msgs.append(f"✅ <b>卖put价差成交</b>{tag} {_label(tr)}\n收入${tr['credit']:.2f}/股"
                         f"（最大亏损${(tr['width'] - tr['credit']) * 100 * tr['qty']:.0f}）")
         elif st == "filled" and tr["status"] == "pending_close":
-            tr.update(status="closed", closed=today.isoformat(),
+            tr.update(status="closed", closed=fill_day,
                       exit_debit=px if px is not None else tr.get("planned_exit_debit"))
             tr["pnl"] = round((tr["credit"] - tr["exit_debit"]) * 100 * tr["qty"], 2)
             msgs.append(f"🧾 <b>卖put价差平仓</b>{tag} {_label(tr)}\n{tr['close_reason']}\n"
@@ -479,11 +482,17 @@ def _cancel_tp(client, tr: dict, sleep) -> bool:
     return False
 
 
-def _check_exits(client, market, trades: list, today: date, sleep, dry_run: bool = False) -> tuple:
+def _check_exits(client, market, trades: list, today: date, sleep, session, dry_run: bool = False) -> tuple:
     """持仓逐笔：该平就（先撤止盈挂单再）挂平仓单；不平就确保止盈挂单在。返回 (msgs, notes)。"""
     msgs, notes = [], []
     for tr in [t for t in trades if t["status"] == "open"]:
         q = market.quotes([tr["short_sym"], tr["long_sym"]])
+        if not session.active:
+            notes.append(session.reason)
+            break
+        if not session.permits_spread(tr, q):
+            notes.append(f"{_label(tr)}：提前收盘尾段未确认合约资格或两腿新报价，跳过")
+            continue
         debit = close_debit(q.get(tr["short_sym"]), q.get(tr["long_sym"]))
         d = exit_decision(tr, debit, today, prior_breach=tr.get("stop_breach", False))
         tr["last_check"] = {"date": today.isoformat(), "close_debit": debit}
@@ -499,6 +508,9 @@ def _check_exits(client, market, trades: list, today: date, sleep, dry_run: bool
                 msgs += _sync_orders(client, [tr], today)   # 撤单时止盈挂单刚好成交
                 if tr["status"] == "open":
                     notes.append(f"{_label(tr)}：止盈挂单撤单未确认，本次不另下平仓单")
+                continue
+            if not session.permits_spread(tr, q):
+                notes.append(f"{_label(tr)}：撤单确认后时段或报价已过期，跳过")
                 continue
             o = _submit_mleg(client, [(tr["short_sym"], "buy", "BUY_TO_CLOSE"),
                                       (tr["long_sym"], "sell", "SELL_TO_CLOSE")], debit, tr["qty"])
@@ -523,20 +535,23 @@ def run(dry_run: bool = False, allow_open: bool = True, today: date | None = Non
     client = client or alpaca_client.paper_trading_client()
     if client is None:
         return {"msgs": [], "status": "未配置ALPACA密钥，跳过"}
+    session = regular_session(client, today)
+    if not session.active:
+        return {"msgs": [], "status": session.reason}
     market = market or AlpacaMarket()
     trades = _load()
     msgs = [] if dry_run else _sync_orders(client, trades, today)
     notes = []
 
-    m, n = _check_exits(client, market, trades, today, sleep, dry_run)
+    m, n = _check_exits(client, market, trades, today, sleep, session, dry_run)
     msgs += m
     notes += n
-    if not dry_run:
-        notes += _shadow(lambda sh: sh.check_all(market, today))
+    if not dry_run and session.active:
+        notes += _shadow(lambda sh: sh.check_all(market, today, session=session))
 
     active = [t for t in trades if t["status"] in ACTIVE]
     free_arms = [a for a in ("control", "scan") if not any(arm_of(t) == a for t in active)]
-    if allow_open:
+    if allow_open and session.active:
         ours = {s for t in active for s in (t["short_sym"], t["long_sym"])}
         foreign = [p.symbol for p in open_option_positions(client) if p.symbol not in ours]
         vix = market.vix()
@@ -559,18 +574,20 @@ def run(dry_run: bool = False, allow_open: bool = True, today: date | None = Non
                     notes.append(f"对照SPY不开：{c['plan']['note']}")
                 elif dry_run:
                     opened_msgs.append(f"[空跑] 对照会卖{_label_plan(c)}")
-                else:
+                elif session.active:
                     opened_msgs.append(_open(client, trades, c, "control", vix, value, today))
                     bp = None if bp is None else bp - c["plan"]["max_loss"]
 
             # 扫描每天都跑（10:30那次），记录全部ETF的IV/RV；有空仓位才下单
             scan = []
             for sym in SCAN_UNIVERSE:
+                if not session.active:
+                    break
                 try:
                     scan.append(_candidate(market, sym, today, value, bp))
                 except Exception as e:
                     scan.append({"underlying": sym, "error": str(e)[:100], "plan": {"ok": False}})
-            if not dry_run:
+            if not dry_run and session.active:
                 log = _load(_SCAN_LOG)
                 log.append({"date": today.isoformat(), "vix": vix, "rows": [
                     {k: c.get(k) for k in ("underlying", "spot", "rv20", "iv", "iv_rv", "error")}
@@ -588,10 +605,10 @@ def run(dry_run: bool = False, allow_open: bool = True, today: date | None = Non
                     notes.append(f"扫描不开：没有IV/RV≥{MIN_IV_RV:g}且规则可做的ETF")
                 elif dry_run:
                     opened_msgs.append(f"[空跑] 扫描会卖{_label_plan(ranked[0])}")
-                else:
+                elif session.active:
                     opened_msgs.append(_open(client, trades, ranked[0], "scan", vix, value, today))
             msgs += opened_msgs
-            if not dry_run:   # 影子样本（2026-10-12起）：每天按同样规则假想开仓，只记账
+            if not dry_run and session.active:
                 def _shadow_open(sh):
                     sc = spy_c
                     if sc is None:
@@ -599,10 +616,12 @@ def run(dry_run: bool = False, allow_open: bool = True, today: date | None = Non
                             sc = _candidate(market, CONTROL, today, value, None)
                         except Exception:
                             sc = None
-                    return sh.open_daily(sc, scan, value, vix, today)
+                    return sh.open_daily(sc, scan, value, vix, today) if session.active else []
                 notes += _shadow(_shadow_open)
     if not dry_run:
         _save(trades)
+    if not session.active:
+        notes.append(session.reason)
     return {"msgs": msgs, "status": "；".join(notes) or status_line(trades)}
 
 
@@ -634,6 +653,14 @@ def reprice(client=None, now: datetime | None = None, sleep=None) -> dict:
     client = client or alpaca_client.paper_trading_client()
     if client is None:
         return {"msgs": [], "status": "未配置ALPACA密钥，跳过"}
+    session = regular_session(client, today, option_guard=True)
+    if not session.active:
+        return {"msgs": [], "status": session.reason}
+    return _reprice(client, now, sleep, session)
+
+
+def _reprice(client, now, sleep, session, market=None):
+    today = now.date()
     trades = _load()
     msgs = _sync_orders(client, trades, today)
     notes, value = [], None
@@ -660,9 +687,20 @@ def reprice(client=None, now: datetime | None = None, sleep=None) -> dict:
         oid = tr["open_order_id"]
         if _order_status(client.get_order_by_id(oid)) not in _WORKING:
             continue   # 部分成交等情况不动，留给_sync_orders
+        q = {}
+        if session.late_start is not None:
+            market = market or AlpacaMarket()
+            q = market.quotes([tr["short_sym"], tr["long_sym"]])
+        if not session.permits_spread(tr, q):
+            notes.append(f"{_label(tr)}：时段已结束或两腿尾段报价未确认，不改价")
+            continue
         st = _cancel_and_wait(client, oid, sleep)
         if st != "canceled":
             notes.append(f"{_label(tr)}：撤单后状态{st or '未知'}，本次不重挂")
+            continue
+        if not session.permits_spread(tr, q):
+            msgs += _sync_orders(client, [tr], today)
+            notes.append(f"{_label(tr)}：撤单确认后时段或报价已过期，跳过")
             continue
         o = _submit_mleg(client, [(tr["short_sym"], "sell", "SELL_TO_OPEN"),
                                   (tr["long_sym"], "buy", "BUY_TO_OPEN")], -new, tr["qty"])
@@ -683,16 +721,20 @@ def guard(client=None, market=None, now: datetime | None = None, sleep=None) -> 
     client = client or alpaca_client.paper_trading_client()
     if client is None:
         return {"msgs": [], "status": "未配置ALPACA密钥，跳过"}
-    r = reprice(client=client, now=now, sleep=sleep)
+    session = regular_session(client, now.date(), option_guard=True)
+    if not session.active:
+        return {"msgs": [], "status": session.reason}
+    r = _reprice(client, now, sleep, session, market)
     notes = [] if r["status"] == "没有需要改价的挂单" else [r["status"]]
     trades = _load()
     market = market or AlpacaMarket()
-    if any(t["status"] == "open" for t in trades):
-        m, n = _check_exits(client, market, trades, now.date(), sleep)
+    if session.active and any(t["status"] == "open" for t in trades):
+        m, n = _check_exits(client, market, trades, now.date(), sleep, session)
         r["msgs"] += m
         notes += n
         _save(trades)
-    notes += _shadow(lambda sh: sh.check_all(market, now.date()) if sh.has_open() else [])
+    if session.active:
+        notes += _shadow(lambda sh: sh.check_all(market, now.date(), session=session) if sh.has_open() else [])
     return {"msgs": r["msgs"], "status": "；".join(notes) or "无挂单、无持仓"}
 
 
