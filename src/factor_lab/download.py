@@ -14,7 +14,7 @@ import pandas as pd
 from .publication import replace_json as atomic_json
 
 
-def fetch_panel(config: dict, staging: Path) -> tuple[pd.DataFrame, dict]:
+def fetch_panel(config: dict, staging: Path, *, prepare_history=None, required_session=None) -> tuple[pd.DataFrame, dict]:
     """Download each declared symbol, never silently replace the requested universe."""
     import yfinance as yf
     from .cache import validate_panel
@@ -42,6 +42,7 @@ def fetch_panel(config: dict, staging: Path) -> tuple[pd.DataFrame, dict]:
     for number, symbol in enumerate(symbols, 1):
         csv_path, meta_path = staging / f"{symbol}.csv", staging / f"{symbol}.json"
         try:
+            reused = False
             if csv_path.exists() and meta_path.exists():
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 if hashlib.sha256(csv_path.read_bytes()).hexdigest() != meta["sha256"]:
@@ -49,6 +50,9 @@ def fetch_panel(config: dict, staging: Path) -> tuple[pd.DataFrame, dict]:
                 panel = validate_panel(pd.read_csv(csv_path, parse_dates=["date"]))
                 if set(panel.symbol) != {symbol}:
                     raise ValueError("Staging symbol mismatch")
+                reused = required_session is None or (
+                    panel.date.max() == required_session and panel.loc[panel.date == required_session, "volume"].iloc[0] > 0)
+            if reused:
                 print(f"[{number}/{len(symbols)}] {symbol}: reused {len(panel)} rows", flush=True)
             else:
                 history = None
@@ -70,6 +74,9 @@ def fetch_panel(config: dict, staging: Path) -> tuple[pd.DataFrame, dict]:
                 missing = set(columns) - set(history.columns)
                 if missing:
                     raise ValueError(f"Missing Yahoo fields for {symbol}: {sorted(missing)}")
+                recovery = None
+                if prepare_history is not None:
+                    history, recovery = prepare_history(symbol, history, request)
                 panel = history[list(columns)].rename(columns=columns).copy()
                 panel.insert(0, "date", history.index.tz_localize(None).normalize())
                 panel.insert(1, "symbol", symbol)
@@ -79,6 +86,8 @@ def fetch_panel(config: dict, staging: Path) -> tuple[pd.DataFrame, dict]:
                 os.replace(temporary, csv_path)
                 meta = {"symbol": symbol, "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
                         "sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(), "rows": len(panel)}
+                if recovery is not None:
+                    meta["daily_bar_recovery"] = recovery
                 atomic_json(meta_path, meta)
                 print(f"[{number}/{len(symbols)}] {symbol}: downloaded {len(panel)} rows", flush=True)
             dates = panel.date
@@ -87,7 +96,10 @@ def fetch_panel(config: dict, staging: Path) -> tuple[pd.DataFrame, dict]:
             panels.append(panel)
             provenance[symbol] = meta
         except Exception as exc:
-            failures.append({"symbol": symbol, "type": type(exc).__name__, "message": str(exc)[:200]})
+            failure = {"symbol": symbol, "type": type(exc).__name__, "message": str(exc)[:350]}
+            if hasattr(exc, "observations"):
+                failure["observations"] = exc.observations
+            failures.append(failure)
             print(f"[{number}/{len(symbols)}] {symbol}: FAILED ({type(exc).__name__})", flush=True)
     if failures:
         atomic_json(staging / "failures.json", {"failures": failures})
