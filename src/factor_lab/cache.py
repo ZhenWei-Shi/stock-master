@@ -80,7 +80,8 @@ def validate_panel(frame):
 
     nulls = out.isna().any(axis=1).to_numpy()
     if nulls.any():
-        _fail_rows('null values are not allowed', out, nulls)
+        columns = out.columns[out.isna().any()].tolist()
+        _fail_rows(f'null values are not allowed in {columns}', out, nulls)
 
     # 日期：只接受 naive datetime64，且必须是午夜；带时区的输入拒绝而不是猜测交易时段
     dates = out['date']

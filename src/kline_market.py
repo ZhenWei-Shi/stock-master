@@ -23,6 +23,7 @@ from .factor_lab.__main__ import load_config
 from .factor_lab.cache import REQUIRED_COLUMNS, validate_panel
 from .factor_lab.download import fetch_panel
 from .factor_lab.publication import publish_json, replace_json
+from .kline_close_bar import prepare_close
 
 BENCHMARK = "SPY"
 REGISTRATION = Path(__file__).resolve().parents[1] / "research" / "factor_lab_v1.toml"
@@ -182,8 +183,10 @@ def _reviewed_visa_bar(history):
 
 
 def _fetch(config, staging):
+    options = {"prepare_history": prepare_close,
+               "required_session": pd.Timestamp(config["download_end_exclusive"]) - pd.Timedelta(days=1)}
     try:
-        return fetch_panel(config, staging)
+        return fetch_panel(config, staging, **options)
     except RuntimeError:
         failure_file = staging / "failures.json"
         if not failure_file.is_file():
@@ -197,6 +200,7 @@ def _fetch(config, staging):
     history = yf.Ticker("V").history(start=config["download_start"], end=config["download_end_exclusive"],
                                      auto_adjust=False, actions=True, repair=False, interval="1d",
                                      timeout=20, raise_errors=True)
+    history, recovery = prepare_close("V", history, {"end": config["download_end_exclusive"]})
     panel, override = _reviewed_visa_bar(history)
     csv_path = staging / "V.csv"
     with _staged_csv(panel, staging) as tmp:
@@ -205,8 +209,10 @@ def _fetch(config, staging):
             "sha256": _sha(csv_path), "rows": len(panel)}
     if override is not None:
         meta["source_override"] = override
+    if recovery is not None:
+        meta["daily_bar_recovery"] = recovery
     replace_json(staging / "V.json", meta)
-    return fetch_panel(config, staging)
+    return fetch_panel(config, staging, **options)
 
 
 def _verify(out, as_of, symbols, sessions):
