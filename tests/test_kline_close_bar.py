@@ -2,12 +2,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import json
 import sys
+from datetime import datetime
 
 import pandas as pd
 import pytest
 
 from src.factor_lab.download import fetch_panel
-from src.kline_close_bar import ET, IncompleteClose, prepare_close
+from src.kline_close_bar import ET, ConflictingClose, IncompleteClose, prepare_close
+from src import kline_market
 
 
 DAY = pd.Timestamp("2026-12-04", tz=ET)
@@ -65,7 +67,8 @@ def test_recovery_rejects_unverifiable_data(defect):
         recent.at[DAY, "High"] = 99.
     ticker = Mock()
     ticker.return_value.history.return_value = recent
-    with patch.dict(sys.modules, yfinance=SimpleNamespace(Ticker=ticker)), pytest.raises(IncompleteClose) as failure:
+    expected = ConflictingClose if defect == "changed units" else IncompleteClose
+    with patch.dict(sys.modules, yfinance=SimpleNamespace(Ticker=ticker)), pytest.raises(expected) as failure:
         prepare_close("X", original, REQUEST)
     assert failure.value.observations["primary_bar"]["Close"] is None
     ticker.return_value.history.assert_called_once()
@@ -92,3 +95,67 @@ def test_restart_repairs_missing_recent_bar_and_records_persistent_nulls(tmp_pat
         assert panel["close"].tolist() == [104., 103.]
         assert len(fetch_panel(cfg, tmp_path, **options)[0]) == 2
         assert ticker.return_value.history.call_count == 5
+
+
+@pytest.mark.parametrize(("field", "primary_value", "replacement_value"), [
+    ("Stock Splits", 2., 0.), ("Stock Splits", 0., 2.),
+    ("Dividends", .5, 0.), ("Dividends", 0., .5),
+    ("Dividends", .5, .500000001), ("Stock Splits", 2., 2.000000001)])
+def test_reject_known_action_conflicts(field, primary_value, replacement_value):
+    original, recent = bars(), bars()
+    original.at[DAY, "Close"] = float("nan")
+    original.at[DAY, field] = primary_value
+    recent.at[DAY, field] = replacement_value
+    ticker = Mock()
+    ticker.return_value.history.return_value = recent
+    with patch.dict(sys.modules, yfinance=SimpleNamespace(Ticker=ticker)), pytest.raises(ConflictingClose) as error:
+        prepare_close("X", original, REQUEST)
+    observed = error.value.observations
+    assert observed["primary_bar"][field] == primary_value
+    assert observed["replacement_bar"][field] == replacement_value
+
+
+def test_missing_primary_action_and_revised_price_can_use_complete_replacement():
+    primary, recent = bars(), bars()
+    primary.loc[DAY, ["Dividends", "Open"]] = [float("nan"), 103.]
+    ticker = Mock()
+    ticker.return_value.history.return_value = recent
+    with patch.dict(sys.modules, yfinance=SimpleNamespace(Ticker=ticker)):
+        recovered, receipt = prepare_close("X", primary, REQUEST)
+    pd.testing.assert_frame_equal(recovered, recent)
+    assert receipt["primary_bar"]["Dividends"] is None
+    assert receipt["replacement_bar"]["Dividends"] == .5
+
+
+@pytest.mark.parametrize("field,age", [("Stock Splits", 0), ("Adj Close", 1), ("Dividends", 2)])
+def test_known_conflict_precedes_missing_fields(field, age):
+    primary = bars().reindex(pd.date_range(DAY-pd.Timedelta(days=2), DAY, tz=ET)).bfill()
+    recent = primary.copy()
+    primary.at[DAY, "Close"] = float("nan")
+    recent.at[DAY, "Volume"] = float("nan")
+    conflict_day = DAY-pd.Timedelta(days=age)
+    recent.at[conflict_day, field] = primary.at[conflict_day, field] + 1.
+    ticker = Mock()
+    ticker.return_value.history.return_value = recent
+    with patch.dict(sys.modules, yfinance=SimpleNamespace(Ticker=ticker)), pytest.raises(ConflictingClose) as failure:
+        prepare_close("X", primary, REQUEST)
+    conflict = failure.value.observations["conflict"]
+    assert conflict["session"] == str(conflict_day.date()) and conflict["field"] == field
+    assert conflict["primary_bar"][field] != conflict["replacement_bar"][field]
+
+
+def test_conflicting_close_does_not_freeze_and_is_not_retryable(tmp_path):
+    primary, retry = bars(), bars()
+    primary.loc[DAY, ["Close", "Stock Splits"]] = [float("nan"), 2.]
+    retry.at[DAY, "Stock Splits"] = 0.
+    ticker = Mock()
+    ticker.return_value.history.side_effect = [primary, retry, bars()]
+    yf = SimpleNamespace(Ticker=ticker, set_tz_cache_location=lambda *_: None, __version__="test")
+    with patch.dict(sys.modules, yfinance=yf), patch.object(kline_market, "load_symbols", return_value=("X",)):
+        with pytest.raises(RuntimeError, match="1 requested symbols failed"):
+            kline_market.freeze(DAY.date(), tmp_path, now=datetime(2026, 12, 4, 17, tzinfo=DAY.tz))
+    failures = json.loads((tmp_path / "staging/failures.json").read_bytes())["failures"]
+    assert [(f["symbol"], f["type"]) for f in failures] == [("X", "ConflictingClose")]
+    assert not (tmp_path / "staging/X.csv").exists()
+    assert not (tmp_path / "panel.csv").exists()
+    assert not (tmp_path / "provenance.json").exists()
