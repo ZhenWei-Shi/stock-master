@@ -7,7 +7,6 @@ from datetime import date, datetime, time, timedelta, timezone
 import errno
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -22,8 +21,9 @@ from .event_lab import sessions_between
 from .factor_lab.__main__ import load_config
 from .factor_lab.cache import REQUIRED_COLUMNS, validate_panel
 from .factor_lab.download import fetch_panel
-from .factor_lab.publication import publish_json, replace_json
+from .factor_lab.publication import publish_json
 from .kline_close_bar import prepare_close
+from .kline_reviewed_bars import apply_reviewed_bar
 
 BENCHMARK = "SPY"
 REGISTRATION = Path(__file__).resolve().parents[1] / "research" / "factor_lab_v1.toml"
@@ -35,12 +35,6 @@ ADJUSTMENT_URL = "https://help.yahoo.com/kb/SLN28256.html"
 EARLY_CLOSES = {date.fromisoformat(d) for d in (
     "2025-07-03", "2025-11-28", "2025-12-24", "2026-11-27", "2026-12-24",
     "2027-11-26", "2028-07-03", "2028-11-24")}
-# Single reviewed issuer observation. Never read a later quote for this date.
-V_SESSION = date(2026, 11, 30)
-V_ISSUER_QUOTE = {"symbol": "V", "currency": "USD", "session_end": "2026-11-30T16:00:00-05:00",
-                  "observed_utc": "2026-12-01T00:37:53+00:00", "open": 431.00, "high": 431.00,
-                  "low": 425.81, "close": 428.75, "volume": 13703144,
-                  "url": "https://investor.visa.com/stock-information/quote-chart/default.aspx"}
 
 
 def load_symbols() -> tuple[str, ...]:
@@ -149,70 +143,10 @@ def _read_csv(path):
     return frame
 
 
-def _reviewed_visa_bar(history):
-    """Replace only the reviewed bad bar; a valid or different provider revision is never edited."""
-    cols = {"Open": "open", "High": "high", "Low": "low", "Close": "close", "Adj Close": "adj_close",
-            "Volume": "volume", "Dividends": "dividend", "Stock Splits": "split"}
-    if history.index.tz is None or str(history.index.tz) != "America/New_York":
-        raise ValueError("Unrecognized Visa source timezone")
-    part = history[list(cols)].rename(columns=cols).copy()
-    part.insert(0, "date", history.index.tz_localize(None).normalize())
-    part.insert(1, "symbol", "V")
-    part.reset_index(drop=True, inplace=True)
-    selected = part.index[part.date == pd.Timestamp(V_SESSION)]
-    if len(selected) != 1:
-        raise ValueError("The reviewed Visa session is missing or duplicated")
-    i = selected[0]
-    raw = {key: float(part.at[i, key]) for key in cols.values()}
-    if raw["open"] <= raw["high"]:
-        # The source has since published a potentially valid bar. Validate the full history.
-        return validate_panel(part), None
-    # A later cash dividend can change only adjusted close. A subsequent split
-    # changes all the OHLC and volume units; such a version needs separate review.
-    if ((part.loc[part.date > pd.Timestamp(V_SESSION), "split"] != 0).any()
-            or raw["split"] or raw["dividend"]
-            or not all(math.isclose(raw[key], expected, rel_tol=0, abs_tol=0.0001)
-                       for key, expected in {"open": 431., "high": 430.91, "low": 425.81, "close": 428.75}.items())):
-        raise ValueError("Visa price units, actions or error signature changed; a new source review is required")
-    for key in ("open", "high", "low", "close", "volume"):
-        part.at[i, key] = V_ISSUER_QUOTE[key]
-    return validate_panel(part), {"session": str(V_SESSION), "issuer_regular_session_ohlcv": V_ISSUER_QUOTE,
-                                 "rejected_yahoo_row": raw, "retained_yahoo_fields": ["adj_close", "dividend", "split"],
-                                 "reason": "Yahoo open exceeded reported high; issuer entire OHLCV used at close. "
-                                           "Issuer volume is as observed and can be revised."}
-
-
 def _fetch(config, staging):
-    options = {"prepare_history": prepare_close,
-               "required_session": pd.Timestamp(config["download_end_exclusive"]) - pd.Timedelta(days=1)}
-    try:
-        return fetch_panel(config, staging, **options)
-    except RuntimeError:
-        failure_file = staging / "failures.json"
-        if not failure_file.is_file():
-            raise
-        failures = json.loads(failure_file.read_bytes())["failures"]
-        if (len(failures) != 1 or failures[0]["symbol"] != "V"
-                or "inconsistent OHLC range" not in failures[0]["message"]
-                or str(V_SESSION) not in failures[0]["message"]):
-            raise
-    import yfinance as yf
-    history = yf.Ticker("V").history(start=config["download_start"], end=config["download_end_exclusive"],
-                                     auto_adjust=False, actions=True, repair=False, interval="1d",
-                                     timeout=20, raise_errors=True)
-    history, recovery = prepare_close("V", history, {"end": config["download_end_exclusive"]})
-    panel, override = _reviewed_visa_bar(history)
-    csv_path = staging / "V.csv"
-    with _staged_csv(panel, staging) as tmp:
-        os.replace(tmp, csv_path)
-    meta = {"symbol": "V", "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
-            "sha256": _sha(csv_path), "rows": len(panel)}
-    if override is not None:
-        meta["source_override"] = override
-    if recovery is not None:
-        meta["daily_bar_recovery"] = recovery
-    replace_json(staging / "V.json", meta)
-    return fetch_panel(config, staging, **options)
+    session = pd.Timestamp(config["download_end_exclusive"]) - pd.Timedelta(days=1)
+    return fetch_panel(config, staging, prepare_history=prepare_close, required_session=session,
+                       review_bar=apply_reviewed_bar)
 
 
 def _verify(out, as_of, symbols, sessions):

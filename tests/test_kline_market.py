@@ -116,24 +116,20 @@ def test_concurrent_lock_excludes_second_collector_releases_after_error(tmp_path
 
 
 def test_visa_review_bound_to_day_units_and_valid_source_revisions():
-    dates = pd.DatetimeIndex(["2026-11-30", "2026-12-01"], tz=market.ET)
-    source = pd.DataFrame(dict(Open=[431., 425.], High=[430.91, 429.], Low=[425.81, 424.],
-                               Close=[428.75, 427.], Volume=[13679202, 1000], Dividends=[0., 0.78]),
-                          index=dates)
-    source["Adj Close"] = [427.97, 427.]
-    source["Stock Splits"] = 0.
-    valid, change = market._reviewed_visa_bar(source)
+    source = pd.DataFrame(dict(date=pd.to_datetime(["2026-11-30", "2026-12-01"]), open=[431., 425.],
+                               high=[430.91, 429.], low=[425.81, 424.], close=[428.75, 427.],
+                               volume=[13679202, 1000], dividend=[0., 0.78], adj_close=[427.97, 427.], split=0.))
+    valid = source.copy()
+    change = market.apply_reviewed_bar("V", valid)
     assert valid.iloc[0][["high", "volume", "adj_close"]].tolist() == [431., 13703144., 427.97]
     assert change["rejected_yahoo_row"]["volume"] == 13679202
     # A provider's corrected valid OHLCV wins, with no issuer substitution.
     corrected = source.copy()
-    corrected.loc[dates[0], ["High", "Volume"]] = [431.01, 13775000.]
-    valid, change = market._reviewed_visa_bar(corrected)
-    assert change is None and valid.iloc[0].volume == 13775000.
-    with pytest.raises(ValueError, match="missing or duplicated"):
-        market._reviewed_visa_bar(source.iloc[1:])
-    for field, i, value in [("Open", 0, 434.), ("Stock Splits", 1, 2.), ("Dividends", 0, 1.)]:
+    corrected.loc[0, ["high", "volume"]] = [431.01, 13775000.]
+    assert market.apply_reviewed_bar("V", corrected) is None and corrected.iloc[0].volume == 13775000.
+    assert market.apply_reviewed_bar("V", source.iloc[1:]) is None
+    for field, i, value in [("open", 0, 434.), ("split", 1, 2.), ("dividend", 0, 1.)]:
         changed = source.copy()
-        changed.loc[dates[i], field] = value
+        changed.loc[i, field] = value
         with pytest.raises(ValueError, match="source review"):
-            market._reviewed_visa_bar(changed)
+            market.apply_reviewed_bar("V", changed)

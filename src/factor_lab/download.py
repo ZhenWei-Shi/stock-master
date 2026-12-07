@@ -14,7 +14,8 @@ import pandas as pd
 from .publication import replace_json as atomic_json
 
 
-def fetch_panel(config: dict, staging: Path, *, prepare_history=None, required_session=None) -> tuple[pd.DataFrame, dict]:
+def fetch_panel(config: dict, staging: Path, *, prepare_history=None, required_session=None,
+                review_bar=None) -> tuple[pd.DataFrame, dict]:
     """Download each declared symbol, never silently replace the requested universe."""
     import yfinance as yf
     from .cache import validate_panel
@@ -80,7 +81,9 @@ def fetch_panel(config: dict, staging: Path, *, prepare_history=None, required_s
                 panel = history[list(columns)].rename(columns=columns).copy()
                 panel.insert(0, "date", history.index.tz_localize(None).normalize())
                 panel.insert(1, "symbol", symbol)
-                panel = validate_panel(panel.reset_index(drop=True))
+                panel = panel.reset_index(drop=True)
+                override = review_bar(symbol, panel) if review_bar is not None else None
+                panel = validate_panel(panel)
                 temporary = csv_path.with_suffix(".csv.tmp")
                 panel.to_csv(temporary, index=False, float_format="%.17g")
                 os.replace(temporary, csv_path)
@@ -88,6 +91,8 @@ def fetch_panel(config: dict, staging: Path, *, prepare_history=None, required_s
                         "sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(), "rows": len(panel)}
                 if recovery is not None:
                     meta["daily_bar_recovery"] = recovery
+                if override is not None:
+                    meta["source_override"] = override
                 atomic_json(meta_path, meta)
                 print(f"[{number}/{len(symbols)}] {symbol}: downloaded {len(panel)} rows", flush=True)
             dates = panel.date
