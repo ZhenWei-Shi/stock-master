@@ -98,7 +98,9 @@ def test_history_checked_without_double_adjustment(tmp_path):
     raw = pd.DataFrame([dict(RAW, date=pd.Timestamp(DAY)), dict(RAW, date=pd.Timestamp(NEXT))])
     with pytest.raises(ValueError):
         repair_history(raw, "AAA", tmp_path)
-    pd.DataFrame([dict(SIP, symbol="AAA", date=str(DAY))]).to_csv(folder / "panel.csv", index=False)
+    from src.factor_lab.cache import REQUIRED_COLUMNS
+    stored = dict(SIP, symbol="AAA", date=str(DAY), adj_close=99, dividend=0, split=0)
+    pd.DataFrame([stored], columns=REQUIRED_COLUMNS).to_csv(folder / "panel.csv", index=False)
     proof = {"date": str(DAY), "panel_sha256": sha256(folder / "panel.csv"),
              "repairs": [{"date": str(DAY), "symbol": "AAA", "sip_raw_daily": SIP}]}
     (folder / "review.json").write_text(json.dumps(proof))
