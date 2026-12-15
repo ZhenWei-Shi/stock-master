@@ -92,6 +92,7 @@ def prepare_close(symbol, history, request):
         # The price-unit reference session must contain all comparison fields.
         if not complete_reference:
             raise ValueError(f"retry lacks complete comparison fields for overlap session {check.date()}")
+        evidence["overlap_verified"] = True
         if not candidate or None in candidate.values() or candidate["Volume"] <= 0 or not candidate["Volume"].is_integer():
             raise ValueError("retry lacks a complete positive-volume daily bar")
         if (min(candidate[k] for k in PRICES) <= 0 or candidate["Low"] > min(candidate["Open"], candidate["Close"])
