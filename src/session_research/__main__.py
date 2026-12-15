@@ -7,6 +7,7 @@ import sys
 
 from ..factor_lab.publication import publish_json, replace_json
 from ..kline_market import _archive_lock
+from .auction import closing_check
 from .inputs import account, read, receipt, schedule
 from .market import ET, Market
 from .recovery import reconstruct
@@ -84,6 +85,18 @@ def run(mode, local, now):
                     result["errors"]["core_gaps"] = sorted(k for k, v in rows.items() if v["relative_regular"] is None)
             except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
                 result["errors"]["sessions"] = str(exc)[:220]
+            if "regular_volume_check" in result:
+                try:
+                    ratios = closing_check(day, names, segments, calendar, market, output)
+                    result["regular_with_closing_print"] = ratios
+                    result["threshold_changes_with_closing_print"] = [
+                        s for s, ratio in ratios.items() if ratio is not None
+                        and (ratio >= 1.5) != (s in result["review"]["groups"]["B"])]
+                    gaps = [s for s, ratio in ratios.items() if ratio is None]
+                    if gaps:
+                        result["errors"]["closing_print_gaps"] = gaps
+                except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+                    result["errors"]["closing_print"] = str(exc)[:220]
         try:
             study = compare_periods(local, day, output)
             result["after"] = study["kline"]["after"]
