@@ -5,7 +5,7 @@
 （wiki stock-master/options-log"财报期权策略的外部证据"）显示：财报期权里略占优势
 的是卖方且扣成本后几乎为零（quanttqueensu/earnings_iv_crush）；唯一显示买方赚钱
 的是"财报前买跨式、公布前卖出"（jakehanson/Pre-earnings-Straddle，2012-2018）。
-免费数据拿不到历史期权报价，只能从现在起用CBOE延迟报价逐个事件记录。
+历史 Cboe 记录按原口径封存。新研究用独立账本记录 Alpaca 指示性期权报价和 IEX 成交价。
 
 事先登记的假设（数据出来之前定好，不事后改标准）：
   H1 财报前买跨式：退出日前ENTRY_SESSIONS个交易日15:50按ask买入ATM跨式（到期日在
@@ -30,7 +30,9 @@ import json
 import math
 import os
 import sys
+from time import monotonic
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 import pytz
@@ -156,7 +158,8 @@ def event_results(ev: dict) -> dict:
         out["realized_move"] = abs(post["spot"] / pre["spot"] - 1)
     if pre and post and pre["bid"] > 0:
         out["h3_ret"] = (pre["bid"] - post["ask"]) / pre["bid"]
-        out["iv_crush"] = ((pre["call_iv"] + pre["put_iv"]) - (post["call_iv"] + post["put_iv"])) / 2
+        if all(q.get(k) is not None for q in (pre, post) for k in ("call_iv", "put_iv")):
+            out["iv_crush"] = ((pre["call_iv"] + pre["put_iv"]) - (post["call_iv"] + post["put_iv"])) / 2
     return out
 
 
@@ -167,17 +170,17 @@ def event_results(ev: dict) -> dict:
 def _load() -> dict:
     try:
         with open(_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            state = json.load(f)
+            if not all(isinstance(state.get(k), dict) for k in ("calendar", "events")):
+                raise ValueError("invalid earnings registry")
+            return state
+    except FileNotFoundError:
         return {"calendar": {}, "calendar_updated": None, "events": {}}
 
 
 def _save(state: dict):
-    os.makedirs(_DATA, exist_ok=True)
-    tmp = _FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1, default=str)
-    os.replace(tmp, _FILE)
+    from .factor_lab.publication import replace_json
+    replace_json(Path(_FILE), state)
 
 
 def default_universe(watchlist: list | None = None) -> list:
@@ -208,15 +211,28 @@ def refresh_calendar(state: dict, universe: list, force: bool = False) -> int:
     today = datetime.now(ET).date()
     soon = [t for t, c in state.get("calendar", {}).items()
             if c and 0 <= (date.fromisoformat(c["date"]) - today).days <= 16]
-    todo = universe if (force or not fresh) else soon
+    retry = [t for t in state.get("calendar_errors", {}) if t in universe]
+    todo = list(dict.fromkeys(soon + retry + (list(universe) if (force or not fresh) else [])))
+    failed = {}
+    deadline = monotonic() + 240
     for t in todo:
-        try:
-            state["calendar"][t] = next_earnings(t)
-        except Exception:
+        if monotonic() >= deadline:
+            failed[t] = "refresh_budget"
             continue
-    if force or not fresh:
+        try:
+            found = next_earnings(t)
+            if not found and t in soon:
+                failed[t] = "unconfirmed_refresh"
+                continue
+            state["calendar"][t] = found
+            state.setdefault("calendar_checked", {})[t] = datetime.now(ET).isoformat()
+        except Exception as exc:
+            failed[t] = type(exc).__name__
+            continue
+    state["calendar_errors"] = failed
+    if (force or not fresh) and len(failed) < len(todo):
         state["calendar_updated"] = datetime.now(ET).isoformat()
-    return len(todo)
+    return len(todo) - len(failed)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -224,11 +240,22 @@ def refresh_calendar(state: dict, universe: list, force: bool = False) -> int:
 # ─────────────────────────────────────────────────────────────
 
 def run_event_lab(watchlist: list | None = None, fetch=None, today: date | None = None) -> dict:
-    """每天15:50运行：更新日历 → 登记新事件 → 按阶段拍快照 → 算结果。"""
-    from .gex_cboe import fetch_cboe_chain
-    fetch = fetch or fetch_cboe_chain
+    """先按前一日登记拍快照，再更新日历。fetch 仅用于离线旧格式测试。"""
+    from .event_forward import study_lock
     today = today or datetime.now(ET).date()
+    with study_lock(Path(_FILE).parent):
+        return _run_locked(watchlist, fetch, today)
+
+
+def _run_locked(watchlist, fetch, today):
+    from .event_forward import collect, reconcile
     state = _load()
+    path = Path(_FILE).with_name("event_indicative.json")
+    report = None
+    if fetch is None:
+        # A full calendar refresh can take minutes. Commit the time-critical record first.
+        report = collect(path, state, today)
+        print(json.dumps(report, ensure_ascii=False), flush=True)
     refreshed = refresh_calendar(state, default_universe(watchlist))
 
     horizon = sessions_between(today, today + timedelta(days=30))[:LOOKAHEAD_SESSIONS + 1]
@@ -248,7 +275,16 @@ def run_event_lab(watchlist: list | None = None, fetch=None, today: date | None 
 
     cancelled = cancel_moved_events(state, today)
 
+    if report is not None:
+        _save(state)
+        reconcile(path, state)
+        return {"ok": not (report["issues"] or state.get("calendar_errors")), "study": report,
+                "calendar_refreshed": refreshed, "calendar_errors": state.get("calendar_errors", {}),
+                "registered": registered, "snapshots": report["snapshots"],
+                "cancelled": cancelled, "tracked": len(state["events"])}
+
     done = []
+    failed = {}
     for key, ev in state["events"].items():
         if ev.get("cancelled"):
             continue
@@ -259,7 +295,8 @@ def run_event_lab(watchlist: list | None = None, fetch=None, today: date | None 
         try:
             data = fetch(ev["ticker"])
         except Exception as e:
-            ev.setdefault("errors", []).append(f"{today}: {e}")
+            failed[key] = type(e).__name__
+            ev.setdefault("errors", []).append(f"{today}: {type(e).__name__}")
             continue
         for st in stages:
             snapshot(data, st, ev)
@@ -267,7 +304,8 @@ def run_event_lab(watchlist: list | None = None, fetch=None, today: date | None 
         ev["results"] = event_results(ev)
 
     _save(state)
-    return {"ok": True, "calendar_refreshed": refreshed, "registered": registered, "snapshots": done,
+    return {"ok": not failed, "issues": failed, "calendar_refreshed": refreshed,
+            "registered": registered, "snapshots": done,
             "cancelled": cancelled, "tracked": len(state["events"])}
 
 
@@ -313,7 +351,7 @@ def summarize(state: dict | None = None) -> str:
              if r.get("implied_move") and r.get("realized_move") is not None]
     fmt = lambda x: "—" if x is None else f"{x * 100:+.2f}%"
     ft = lambda t: "—" if t is None else f"{t:+.1f}"
-    lines = [f"🧪 <b>事件实验室</b>  已登记{len(state['events'])}个财报事件",
+    lines = [f"🧪 <b>事件实验室（旧报价）</b>  已登记{len(state['events'])}个财报事件",
              f"H1 财报前买跨式：{n1}笔  平均{fmt(m1)}（中间价{fmt(m1m)}） t={ft(t1)}  "
              f"{'达到判断样本量' if n1 >= H1_MIN_EVENTS else f'样本未满{H1_MIN_EVENTS}，不下结论'}",
              f"H3 卖跨式扛财报：{n3}笔  平均{fmt(m3)}（占权利金） t={ft(t3)}  "
@@ -332,7 +370,7 @@ def summarize(state: dict | None = None) -> str:
     return "\n".join(lines)
 
 
-def run_in_subprocess(watchlist: list | None = None, timeout: int = 900) -> str:
+def run_in_subprocess(watchlist: list | None = None, timeout: int = 600) -> str:
     """
     供scheduler调用：子进程运行，跑完退出释放内存。2026-09-29服务器实测：刷新105只
     股票的财报日历让进程内存从173MB涨到337MB，而服务器可用内存约345MB，不能在
@@ -343,8 +381,13 @@ def run_in_subprocess(watchlist: list | None = None, timeout: int = 900) -> str:
     args = [sys.executable, "-m", "src.event_lab"]
     if watchlist:
         args += ["--watchlist", ",".join(watchlist)]
-    r = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=timeout,
-                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    try:
+        r = subprocess.run(args, cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    except subprocess.TimeoutExpired as exc:
+        # The child flushes the independent quote receipt before calendar refresh.
+        captured = exc.stdout.decode("utf8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
+        raise RuntimeError("事件日历或报价超时，请核实独立回执 " + (captured or "")[-700:]) from None
     if r.returncode != 0:
         tail = (r.stderr or "").strip().splitlines()
         raise RuntimeError(tail[-1] if tail else f"exit {r.returncode}")
@@ -353,9 +396,13 @@ def run_in_subprocess(watchlist: list | None = None, timeout: int = 900) -> str:
 
 if __name__ == "__main__":
     if "--summary" in sys.argv:
+        from .event_forward import summary
         print(summarize())
+        print(summary(Path(_FILE).with_name("event_indicative.json")))
     else:
         wl = sys.argv[sys.argv.index("--watchlist") + 1].split(",") if "--watchlist" in sys.argv else None
         r = run_event_lab(wl)
-        print(f"日历刷新{r['calendar_refreshed']}只，新登记{r['registered']}，快照{r['snapshots']}，"
-              f"作废{r['cancelled']}，累计{r['tracked']}个事件")
+        print(json.dumps(r, ensure_ascii=False))
+        if not r["ok"]:
+            print(json.dumps(r, ensure_ascii=False), file=sys.stderr)
+            sys.exit(2)

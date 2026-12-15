@@ -19,11 +19,8 @@ from datetime import datetime
 
 import numpy as np
 import pytz
-import requests
 
 ET = pytz.timezone("America/New_York")
-CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{symbol}.json"
-_HEADERS = {"User-Agent": "Mozilla/5.0 (stock-master personal research)"}
 
 MAX_DTE         = 45      # 只看45天内到期的合约（近月伽马影响最大）
 STRIKE_BAND     = 0.20    # 墙/分布只看现价±20%的行权价
@@ -44,10 +41,10 @@ def parse_occ(symbol: str):
 
 
 def fetch_cboe_chain(symbol: str, timeout: int = 20) -> dict:
-    r = requests.get(CBOE_URL.format(symbol=symbol.upper()), headers=_HEADERS, timeout=timeout)
-    r.raise_for_status()
-    payload = r.json()
-    return {**payload["data"], "quote_timestamp": payload.get("timestamp")}
+    # https://www.cboe.com/data/quotes/all/options prohibits automated downloads.
+    # Preserve existing callers' missing-data paths. Do not substitute modified
+    # quotes for a prior valuation, or expose them to trading.
+    raise RuntimeError("Cboe delayed quote table automation disabled")
 
 
 def _bs_gamma(S, K, iv, T):

@@ -825,7 +825,7 @@ def run_scheduler(watchlist: list, account: float, mode: str = "paper",
 
     def _event_lab():
         """15:50 事件实验室（只记录不下单）：刷新财报日历、登记确认的财报、按入场/退出/
-        财报后三个阶段拍CBOE期权快照。CBOE延迟约15分钟，15:50拿到的约是15:35的报价。
+        财报后三个阶段采集独立的指示性报价，不拼接旧期权快照。
         子进程运行：刷新日历时内存会涨约160MB，不能留在常驻进程里。"""
         try:
             from src.event_lab import run_in_subprocess
