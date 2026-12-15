@@ -22,8 +22,8 @@ from .factor_lab.__main__ import load_config
 from .factor_lab.cache import REQUIRED_COLUMNS, validate_panel
 from .factor_lab.download import fetch_panel
 from .factor_lab.publication import publish_json
-from .kline_close_bar import prepare_close
-from .kline_reviewed_bars import apply_reviewed_bar
+from .kline_crosscheck import CrossCheck
+from .kline_reviewed_bars import apply_reviewed_bar  # public compatibility for archived review tools
 
 BENCHMARK = "SPY"
 REGISTRATION = Path(__file__).resolve().parents[1] / "research" / "factor_lab_v1.toml"
@@ -145,8 +145,9 @@ def _read_csv(path):
 
 def _fetch(config, staging):
     session = pd.Timestamp(config["download_end_exclusive"]) - pd.Timedelta(days=1)
-    return fetch_panel(config, staging, prepare_history=prepare_close, required_session=session,
-                       review_bar=apply_reviewed_bar)
+    check = CrossCheck(session, EARLY_CLOSES)
+    return fetch_panel(config, staging, prepare_history=check.prepare, required_session=session,
+                       review_bar=check.review)
 
 
 def _verify(out, as_of, symbols, sessions):
