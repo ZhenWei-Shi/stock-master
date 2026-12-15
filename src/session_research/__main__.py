@@ -1,0 +1,122 @@
+"""Scheduled, independent research companion for the stock-window archives."""
+import argparse
+from datetime import datetime, time
+import json
+from pathlib import Path
+import sys
+
+from ..factor_lab.publication import publish_json, replace_json
+from ..kline_market import _archive_lock
+from .auction import closing_check
+from .inputs import account, read, receipt, schedule
+from .market import ET, Market
+from .recovery import reconstruct
+from .risk import observe
+from .segments import segment_report
+from .study import h4, kline, official
+
+
+def compare_periods(local, day, output):
+    root = local / "kline-v1/forward"
+    snapshot = account(local, receipt(local, day))
+    result = {"through": str(day), "kline": kline(root, day),
+              "overnight_factor": h4(snapshot["files"]["overnight_lab.json"]["data"]["trades"]),
+              "basis": "Date-weighted. Entry windows spanning Dec 6 separate. Excludes supplements."}
+    replace_json(output / "comparison" / (str(day) + ".json"), result)
+    return result
+
+
+def close(local, day, calendar, market, output):
+    record = reconstruct(local, day, calendar, market, output)
+    if record["status"] == "official_available":
+        record["groups"] = official(local / "kline-v1/forward", day)["groups"]
+    return {"date": str(day), "source": record["status"], "groups": {k: record["groups"][k] for k in "ABC"}}
+
+
+def run(mode, local, now):
+    output = local / "extended-session-watch"
+    output.mkdir(parents=True, exist_ok=True)
+    calendar = schedule(local, now)
+    day = now.date()
+    with _archive_lock(output / ".research.lock"):
+        if mode == "night":
+            row = observe(local, now, calendar, Market())
+            if row["status"] == "outside_session":
+                return row
+            path = output / "risk" / row["trade_date"] / (now.strftime("%Y%m%dT%H%M%S%z") + ".json")
+            earlier = sorted(path.parent.glob("*.json"))
+            previous = read(earlier[-1]) if earlier else {"prices": {}, "missing": {}}
+            changes = []
+            for s in row["alerts"]:
+                prior = previous["prices"].get(s, {})
+                current = row["prices"][s]
+                if (current["short_put_at_or_below"] != prior.get("short_put_at_or_below", [])
+                        or current["move_alert"] != prior.get("move_alert", False)
+                        or (current["move_alert"] and current["change"] * prior.get("change", 0) < 0)):
+                    changes.append(s)
+            row["new_alerts"] = changes
+            row["new_missing"] = sorted(row["missing"].keys() - previous["missing"].keys())
+            row["new_issues"] = sorted(set(row["issues"]) - set(previous.get("issues", [])))
+            publish_json(path, row)
+            return {**row, "prices": {k: row["prices"][k] for k in changes}, "path": str(path)}
+        if day not in calendar:
+            return {"status": "holiday"}
+        if now.time() < time(17, 30):
+            raise ValueError("closing window not due")
+        market = Market() if mode == "close" else None
+        result = {"date": str(day), "errors": {}}
+        if mode == "close":
+            try:
+                result["review"] = close(local, day, calendar, market, output)
+            except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+                result["errors"]["review"] = str(exc)[:220]
+            try:
+                segments = segment_report(day, calendar, market, output)
+                rows = segments["stocks"]
+                result["regular_ratios"] = sum(item["relative_regular"] is not None for item in rows.values())
+                result["night_rows"] = sum(item["overnight"] is not None for item in rows.values())
+                if "review" in result:
+                    names = result["review"]["groups"]["A"]
+                    result["regular_volume_check"] = {s: rows[s]["relative_regular"] for s in names}
+                    result["volume_threshold_changes"] = [
+                        s for s in names if rows[s]["relative_regular"] is not None
+                        and (rows[s]["relative_regular"] >= 1.5) != (s in result["review"]["groups"]["B"])]
+                if result["regular_ratios"] < len(rows):
+                    result["errors"]["core_gaps"] = sorted(k for k, v in rows.items() if v["relative_regular"] is None)
+            except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+                result["errors"]["sessions"] = str(exc)[:220]
+            if "regular_volume_check" in result:
+                try:
+                    ratios = closing_check(day, names, segments, calendar, market, output)
+                    result["regular_with_closing_print"] = ratios
+                    result["threshold_changes_with_closing_print"] = [
+                        s for s, ratio in ratios.items() if ratio is not None
+                        and (ratio >= 1.5) != (s in result["review"]["groups"]["B"])]
+                    gaps = [s for s, ratio in ratios.items() if ratio is None]
+                    if gaps:
+                        result["errors"]["closing_print_gaps"] = gaps
+                except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+                    result["errors"]["closing_print"] = str(exc)[:220]
+        try:
+            study = compare_periods(local, day, output)
+            result["after"] = study["kline"]["after"]
+            result["h4_after"] = study["overnight_factor"]["after"]
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+            result["errors"]["comparison"] = str(exc)[:220]
+        result["status"] = "partial" if result["errors"] else "checked"
+        replace_json(output / mode / (str(day) + ".json"), result)
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["close", "night", "study"])
+    parser.add_argument("--local", type=Path, required=True)
+    args = parser.parse_args()
+    result = run(args.mode, args.local.resolve(), datetime.now(ET))
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    return 2 if result["status"] == "partial" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
