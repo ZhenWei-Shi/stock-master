@@ -16,6 +16,18 @@ from .session_research.market import ET, SYMBOL, daily_row
 ACCESS = Path(__file__).resolve().parents[2] / "sip-market.json"
 
 
+def _sip_shell(config):
+    """Use the task owner's explicit executable, never the interactive PATH."""
+    path = config.get("powershell")
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("SIP PowerShell path not configured")
+    shell = Path(path)
+    if (not shell.is_absolute() or shell.name.lower() != "pwsh.exe"
+            or path.startswith(("\\\\", "//")) or not shell.is_file()):
+        raise ValueError("SIP PowerShell executable unavailable")
+    return shell
+
+
 def read_sip(access, symbol, day, closing):
     if not SYMBOL.fullmatch(symbol):
         raise ValueError("unexpected symbol")
@@ -25,7 +37,7 @@ def read_sip(access, symbol, day, closing):
         raise ValueError("unavailable paper market data access")
     start = datetime.combine(day, time(), ET)
     end = datetime.combine(day, closing, ET)
-    cmd = ["pwsh.exe", "-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_name("kline_sip.ps1")),
+    cmd = [str(_sip_shell(config)), "-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_name("kline_sip.ps1")),
            "-CredentialFile", str(credential), "-Symbol", symbol,
            "-StartUtc", start.astimezone(timezone.utc).isoformat(),
            "-EndUtc", end.astimezone(timezone.utc).isoformat()]
@@ -125,8 +137,21 @@ class CrossCheck:
                 float(row.adj_close), price, abs_tol=.005, rel_tol=0):
             raise ValueError("inconsistent adjustment basis")
         raw = {k: float(row[k]) for k in ("open", "high", "low", "close", "volume", "dividend", "split", "adj_close")}
-        sip = self.reader(self.access, symbol, day, closing)
-        verified_bar(raw, sip, price)
+        stage = "sip_read"
+        try:
+            sip = self.reader(self.access, symbol, day, closing)
+            stage = "sip_verify"
+            verified_bar(raw, sip, price)
+        except ValueError as exc:
+            # The downloader records observations even for an unpublished panel.
+            # Never attach credentials, paths, subprocess arguments or stderr.
+            exc.observations = {
+                "stage": stage, "bar_date": str(day),
+                "missing_close": bool(pd.isna(row.close)),
+                "bad_high": bool(row.high < max(row.open, price) - OHLC_TOLERANCE),
+                "bad_low": bool(row.low > min(row.open, price) + OHLC_TOLERANCE),
+            }
+            raise
         return {"source": "Alpaca SIP 1Day raw", "symbol": symbol, "date": str(day),
                 "observed_utc": datetime.now(timezone.utc).isoformat(),
                 "yahoo": {k: v if math.isfinite(v) else None for k, v in raw.items()},

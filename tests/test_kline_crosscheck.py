@@ -109,13 +109,17 @@ def test_secondary_cannot_bypass_yahoo_overlap_and_action_guard(tmp_path, monkey
 
 def test_reader_limits_subprocess_and_response(tmp_path):
     config = tmp_path/"sip.json"
-    config.write_text(json.dumps({"credential_file": str(config)}))
+    shell = tmp_path/"registered shell"/"pwsh.exe"
+    shell.parent.mkdir()
+    shell.touch()
+    config.write_text(json.dumps({"credential_file": str(config), "powershell": str(shell)}))
     tr = dict(t="2026-12-14T05:00:00Z", o=636.5, h=636.5, l=622.35, c=626.12, v=983467)
     response = {"bars": {"DE": [tr]}}
     call = lambda: check.read_sip(config, "DE", date(2026,12,14), time(16))
     with patch.object(check.subprocess, "run") as worker:
         worker.return_value = SimpleNamespace(stdout=json.dumps(response), returncode=0)
         assert call() == SIP
+        assert worker.call_args.args[0][0] == str(shell)
         assert worker.call_args.kwargs["timeout"] == 22
         response["next_page_token"] = "more"
         worker.return_value.stdout = json.dumps(response)
@@ -125,3 +129,47 @@ def test_reader_limits_subprocess_and_response(tmp_path):
         with pytest.raises(ValueError) as error:
             call()
         assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("bad", [None, 1, "", "pwsh.exe", "bin/pwsh.exe", "missing", "wrong", "dir"])
+def test_never_fall_back_to_path(tmp_path, bad):
+    config = tmp_path/"sip.json"
+    if bad in ("wrong", "missing", "dir"):
+        path = tmp_path/("other.exe" if bad == "wrong" else "pwsh.exe")
+        if bad == "wrong":
+            path.touch()
+        if bad == "dir":
+            path.mkdir()
+        bad = str(path)
+    values = {"credential_file": str(config)}
+    if bad is not None:
+        values["powershell"] = bad
+    config.write_text(json.dumps(values))
+    with patch.object(check.subprocess, "run") as worker, pytest.raises(ValueError, match="PowerShell"):
+        check.read_sip(config, "DE", DAY.date(), time(16))
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", [FileNotFoundError("private"), check.subprocess.TimeoutExpired("private", 22)])
+def test_launch_fault_has_bar_context_without_private_parameters(tmp_path, fault):
+    config = tmp_path/"sip.json"
+    shell = tmp_path/"pwsh.exe"
+    shell.touch()
+    config.write_text(json.dumps({"credential_file": str(config), "powershell": str(shell)}))
+    data = frame()
+    original = data.copy()
+    with patch.object(check.subprocess, "run", side_effect=fault), pytest.raises(ValueError) as caught:
+        check.CrossCheck(DAY, set(), config).review("DE", data)
+    assert type(fault).__name__ in str(caught.value)
+    assert "private" not in str(caught.value)
+    assert caught.value.observations == dict(stage="sip_read", bar_date="2026-12-14",
+                                             missing_close=False, bad_high=True, bad_low=False)
+    pd.testing.assert_frame_equal(data, original)
+
+
+def test_verification_failure_is_distinct_from_reader_failure(tmp_path):
+    checker = review(tmp_path)
+    checker.reader.return_value = dict(SIP, close=625.)
+    with pytest.raises(ValueError, match="source disagreement") as caught:
+        checker.review("DE", frame())
+    assert caught.value.observations["stage"] == "sip_verify"
