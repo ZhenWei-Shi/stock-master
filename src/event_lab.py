@@ -211,7 +211,9 @@ def refresh_calendar(state: dict, universe: list, force: bool = False) -> int:
     today = datetime.now(ET).date()
     soon = [t for t, c in state.get("calendar", {}).items()
             if c and 0 <= (date.fromisoformat(c["date"]) - today).days <= 16]
-    retry = [t for t in state.get("calendar_errors", {}) if t in universe]
+    state["calendar_universe"] = sorted(set(universe))
+    retry = [t for t in universe if (t in state.get("calendar_errors", {}) or t not in state["calendar"]
+                                     or t not in state.get("calendar_checked", {}))]
     todo = list(dict.fromkeys(soon + retry + (list(universe) if (force or not fresh) else [])))
     failed = {}
     deadline = monotonic() + 240
@@ -230,7 +232,7 @@ def refresh_calendar(state: dict, universe: list, force: bool = False) -> int:
             failed[t] = type(exc).__name__
             continue
     state["calendar_errors"] = failed
-    if (force or not fresh) and len(failed) < len(todo):
+    if (force or not fresh) and not failed and todo:
         state["calendar_updated"] = datetime.now(ET).isoformat()
     return len(todo) - len(failed)
 
@@ -261,7 +263,7 @@ def _run_locked(watchlist, fetch, today):
     horizon = sessions_between(today, today + timedelta(days=30))[:LOOKAHEAD_SESSIONS + 1]
     registered = []
     for t, c in state["calendar"].items():
-        if not c or c["timing"] == "unconfirmed":
+        if not c or c["timing"] not in ("BMO", "AMC"):
             continue
         ev_date = date.fromisoformat(c["date"])
         key = f"{t}_{c['date']}"
@@ -277,8 +279,11 @@ def _run_locked(watchlist, fetch, today):
 
     if report is not None:
         _save(state)
-        reconcile(path, state)
-        return {"ok": not (report["issues"] or state.get("calendar_errors")), "study": report,
+        info = reconcile(path, state, today)
+        # An absent pre-launch dependency cannot be fixed by repeating the collection.
+        failed = (info["today"]["status"] in {"blocked", "partial", "no_receipt"}
+                  or any(a["kind"] != "entry_soon" for a in info["alerts"]))
+        return {"ok": not failed, "study": report, "coverage": info,
                 "calendar_refreshed": refreshed, "calendar_errors": state.get("calendar_errors", {}),
                 "registered": registered, "snapshots": report["snapshots"],
                 "cancelled": cancelled, "tracked": len(state["events"])}
@@ -342,7 +347,9 @@ def _mt(xs):
 
 
 def summarize(state: dict | None = None) -> str:
-    state = state or _load()
+    live = state is None
+    if live:
+        state = _load()
     res = [e.get("results") or {} for e in state["events"].values() if not e.get("cancelled")]
     n1, m1, t1 = _mt([r.get("h1_ret") for r in res])
     _, m1m, _ = _mt([r.get("h1_ret_mid") for r in res])
@@ -367,6 +374,9 @@ def summarize(state: dict | None = None) -> str:
                       if e["event_date"] >= today and not e.get("cancelled"))[:8]
     if upcoming:
         lines.append("即将到来：" + "，".join(f"{t} {d[5:]} {tm}" for d, t, tm in upcoming))
+    if live:
+        from .event_forward import summary
+        lines.append(summary(Path(_FILE).with_name("event_indicative.json"), state))
     return "\n".join(lines)
 
 
@@ -396,9 +406,7 @@ def run_in_subprocess(watchlist: list | None = None, timeout: int = 600) -> str:
 
 if __name__ == "__main__":
     if "--summary" in sys.argv:
-        from .event_forward import summary
         print(summarize())
-        print(summary(Path(_FILE).with_name("event_indicative.json")))
     else:
         wl = sys.argv[sys.argv.index("--watchlist") + 1].split(",") if "--watchlist" in sys.argv else None
         r = run_event_lab(wl)

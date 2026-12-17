@@ -5,11 +5,9 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from .event_integrity import FIELDS, STAGES, validate_study
 from .event_quotes import ET, SOURCE, Reader, Unavailable, check_pair, in_window, stamp, validate_times
 from .factor_lab.publication import replace_json
-
-_FIELDS = ("ticker", "event_date", "timing", "registered", "entry", "exit", "post")
-_STAGES = ("entry", "exit", "post")
 
 
 @contextmanager
@@ -37,9 +35,7 @@ def load_study(path):
     if (state.get("source") != SOURCE or not isinstance(state.get("events"), dict)
             or not isinstance(state.get("days"), dict)):
         raise ValueError("unrecognized indicative ledger")
-    for ev in state["events"].values():
-        if any(s.get("source") != SOURCE for s in ev["snapshots"].values()):
-            raise ValueError("mixed quote sources")
+    validate_study(state)
     return state
 
 
@@ -65,9 +61,9 @@ def checked_event(study, key, ev, stage, registry, today):
         if not checked or not timedelta(0) <= clock() - stamp(checked) <= timedelta(days=7):
             raise Unavailable("calendar_stale")
     rule = schedule_for(date.fromisoformat(ev["event_date"]), ev["timing"])
-    if any(str(rule[k]) != ev[k] for k in _STAGES):
+    if any(str(rule[k]) != ev[k] for k in STAGES):
         raise Unavailable("schedule_changed")
-    fields = {k: ev[k] for k in _FIELDS}
+    fields = {k: ev[k] for k in FIELDS}
     record = study["events"].get(key, dict(fields, snapshots={}))
     if record.get("cancelled") or any(record[k] != value for k, value in fields.items()):
         raise Unavailable("changed_or_cancelled_registration")
@@ -119,7 +115,7 @@ def collect(path: Path, calendar_state, today: date, client=Reader):
     if day in study["days"]:
         return study["days"][day]
     due = [(key, ev, stage) for key, ev in calendar_state["events"].items()
-           if not ev.get("cancelled") for stage in _STAGES if ev.get(stage) == day]
+           if not ev.get("cancelled") for stage in STAGES if ev.get(stage) == day]
     report = dict(date=day, source=SOURCE, due=len(due), snapshots=[], issues={})
     if not in_window(clock(), today):
         raise Unavailable("outside_sampling_window")
@@ -147,11 +143,14 @@ def collect(path: Path, calendar_state, today: date, client=Reader):
     report["status"] = ("partial" if report["snapshots"] else "blocked") if report["issues"] else (
         "captured" if due else "no_due_events")
     study["days"][day] = report
+    # A new raw receipt invalidates yesterday's derived summary until the calendar refresh finishes.
+    study.pop("coverage", None)
+    validate_study(study)
     replace_json(path, study)
     return report
 
 
-def reconcile(path, registry):
+def reconcile(path, registry, today=None):
     """Exclude rescheduled events even if the calendar refreshed after this day's quotes."""
     study = load_study(path)
     changed = False
@@ -166,13 +165,30 @@ def reconcile(path, registry):
             record["cancelled"] = "registration_changed"
             record["results"] = {}
             changed = True
+    if today is not None:
+        from .event_coverage import coverage
+        study["coverage"] = coverage(registry, study, today)
+        changed = True
+    elif changed:
+        study.pop("coverage", None)
     if changed:
         replace_json(path, study)
+    return study.get("coverage")
 
 
-def summary(path):
+def summary(path, registry=None):
     study = load_study(path)
     reports = study["days"]
+    if registry is not None:
+        from .event_coverage import coverage, describe
+        from .event_lab import sessions_between
+        from datetime import time
+        now = clock()
+        day = now.date()
+        if now.time() < time(15, 55) and day.isoformat() not in reports:
+            day -= timedelta(days=1)
+        as_of = sessions_between(day - timedelta(days=14), day)[-1]
+        return describe(coverage(registry, study, as_of))
     if not reports:
         return "独立指示性报价尚无回执"
     latest = reports[max(reports)]
