@@ -281,6 +281,8 @@ def test_calendar_misses_are_retained_and_reported(monkeypatch):
 
 
 def test_capture_and_registry_save_in_separate_files(archive, monkeypatch):
+    # This synthetic registration predates the real feed launch.
+    monkeypatch.setattr("src.event_coverage.SOURCE_START", at(9).date())
     _, state, path = archive
     registry_path = path.with_name("event_lab.json")
     registry_path.write_text(json.dumps(state))
