@@ -1,13 +1,14 @@
 """Monitor the last frozen exposure; the only remote operations are market-data reads."""
-from datetime import timedelta
+from datetime import time, timedelta
 import re
 import urllib.error
 
-from .inputs import account, read, receipt, source
+from .inputs import account, receipt, source
 from .market import daily_row, parse_stamp, positive, session
+from .pair_exposure import paired_puts
 
 
-def exposure(local, previous):
+def exposure(local, previous, close=time(16)):
     record = receipt(local, previous)
     snap = account(local, record)
     books = source(local, record, "status", r"\.local/stock-windows/[\d-]+/audit_close/status\.out")
@@ -15,7 +16,6 @@ def exposure(local, previous):
     if books["closes"][-1]["session"] != str(previous):
         raise ValueError("stale independent books")
     strikes = {}
-    incomplete = []
     symbols = {"SSO", "SPY"}
     for book in books["books"].values():
         symbols.update(s for s, qty in book["positions"].items() if qty)
@@ -36,16 +36,10 @@ def exposure(local, previous):
         sym = row["underlying"]
         symbols.add(sym)
         strikes.setdefault(sym, {})["shadow-" + str(row["id"])] = positive(row["short_strike"])
-    pair = local / "stock-audit" / ("close-" + previous.strftime("%Y%m%d")) / "pair-status.json"
-    if pair.exists() and (last := read(pair)["last"])["day"] == str(previous):
-        for arm, book in last["arms"].items():
-            trade = book["position"]
-            if trade:
-                sym = trade["underlying"]
-                symbols.add(sym)
-                strikes.setdefault(sym, {})["pair-" + arm] = int(trade["short_sym"][-8:]) / 1000
-    else:
-        incomplete.append("paired shadow positions unavailable")
+    positions, incomplete = paired_puts(local, previous, close)
+    for arm, (sym, strike) in positions.items():
+        symbols.add(sym)
+        strikes.setdefault(sym, {})["pair-" + arm] = strike
     return symbols, strikes, incomplete
 
 
@@ -69,7 +63,7 @@ def observe(local, now, calendar, market):
     if segment not in ("overnight", "pre"):
         return {"status": "outside_session", "date": str(target)}
     previous = max(d for d in calendar if d < target)
-    symbols, strikes, issues = exposure(local, previous)
+    symbols, strikes, issues = exposure(local, previous, calendar[previous][1])
     closes = market.daily(symbols, previous, calendar[previous][1])
     prices, missing = {}, {}
     feeds = ["delayed_sip", "overnight"] if segment == "overnight" else ["delayed_sip"]
