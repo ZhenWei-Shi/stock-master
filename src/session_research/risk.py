@@ -1,24 +1,61 @@
 """Monitor the last frozen exposure; the only remote operations are market-data reads."""
-from datetime import time, timedelta
+from datetime import date, time, timedelta
+import math
 import re
 import urllib.error
 
-from .inputs import account, receipt, source
-from .market import daily_row, parse_stamp, positive, session
+from .inputs import account, read, receipt, source
+from .market import SYMBOL, daily_row, parse_stamp, positive, session
 from .pair_exposure import paired_puts
+
+
+INDEPENDENT = {"A", "B", "SPY_BUY_HOLD", "SPY_RISK", "SECTOR_EQUAL", "CASH"}
+INDEPENDENT_RULES = "8b90a020a9fd6833b8f2ef9cba6befda5b84394c1e591a206b4fb4f7123edd9e"
+
+
+def _independent_symbols(local, previous, status, fries):
+    """Quarantine a verified, stale six-book snapshot without pricing stale holdings."""
+    cutoff = status["closes"][-1]["session"]
+    books = status["books"]
+    symbols = set()
+    for book in books.values():
+        if book.get("last_close", cutoff) != cutoff:
+            raise ValueError("inconsistent independent close dates")
+        for sym, qty in book["positions"].items():
+            if (not SYMBOL.fullmatch(sym) or type(qty) not in (int, float)
+                    or not math.isfinite(qty) or qty < 0):
+                raise ValueError("invalid independent position")
+            if qty:
+                symbols.add(sym)
+    if cutoff == str(previous):
+        return symbols, []
+
+    # A late close in a correctly bound status file is distinct from a missing,
+    # malformed, wrong-account or tampered source. The latter still fail closed.
+    if (date.fromisoformat(cutoff) >= previous or status["mode"] != "local_paper"
+            or status["initialized"] is not True or status["rules_hash"] != INDEPENDENT_RULES
+            or set(books) != INDEPENDENT
+            or any(b["code"] != code or b["last_close"] != cutoff for code, b in books.items())):
+        raise ValueError("invalid independent snapshot")
+    bindings = read(local / "stock-audit/account-binding.json")
+    if (fries["endpoint"].rstrip("/") != "https://paper-api.alpaca.markets"
+            or not fries["account_id"] or fries["account_id"] != bindings["new_friestrader_account_id"]
+            or fries["account_id"] == bindings["old_account_id"]
+            or parse_stamp(fries["captured_at_utc"]).date() != previous):
+        raise ValueError("second paper identity or observation date mismatch")
+    last = ", ".join(sorted(symbols)) or "none"
+    return set(), [f"Independent books excluded: no verified close for {previous}; "
+                   f"last close {cutoff}, last-known symbols only: {last}"]
 
 
 def exposure(local, previous, close=time(16)):
     record = receipt(local, previous)
     snap = account(local, record)
-    books = source(local, record, "status", r"\.local/stock-windows/[\d-]+/audit_close/status\.out")
+    books = source(local, record, "status", rf"\.local/stock-windows/{previous}/audit_close/status\.out")
     fries = source(local, record, "fries", r"\.local/friestrader/account-\d{8}T\d{6}Z\.json")
-    if books["closes"][-1]["session"] != str(previous):
-        raise ValueError("stale independent books")
+    independent, issues = _independent_symbols(local, previous, books, fries)
     strikes = {}
-    symbols = {"SSO", "SPY"}
-    for book in books["books"].values():
-        symbols.update(s for s, qty in book["positions"].items() if qty)
+    symbols = {"SSO", "SPY"} | independent
     for row in snap["alpaca"]["positions"] + fries["positions"]:
         sym = row["symbol"]
         contract = re.fullmatch(r"([A-Z.]+)\d{6}([CP])(\d{8})", sym)
@@ -40,7 +77,7 @@ def exposure(local, previous, close=time(16)):
     for arm, (sym, strike) in positions.items():
         symbols.add(sym)
         strikes.setdefault(sym, {})["pair-" + arm] = strike
-    return symbols, strikes, incomplete
+    return symbols, strikes, issues + incomplete
 
 
 def assess(tick, now, calendar, target, reference, strikes):
