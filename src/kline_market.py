@@ -24,6 +24,7 @@ from .factor_lab.download import fetch_panel
 from .factor_lab.publication import publish_json
 from .kline_crosscheck import CrossCheck
 from .kline_reviewed_bars import apply_reviewed_bar  # public compatibility for archived review tools
+from .kline_session_gap import recover_session
 
 BENCHMARK = "SPY"
 REGISTRATION = Path(__file__).resolve().parents[1] / "research" / "factor_lab_v1.toml"
@@ -180,7 +181,34 @@ def _check_acquisition(acquired, coverage, close, finished):
             raise ValueError(f"Invalid source receipt or acquisition time: {symbol}")
 
 
+def _assemble(parts, source, staging, symbols, sessions, deadline, close, now):
+    raw = pd.concat(parts, ignore_index=True)
+    if set(sessions).issubset(set(parts[-1].date.dt.date)):
+        return _checked_panel(raw, symbols, sessions)
+    # Never repair an untrusted primary receipt. Keep its bytes, acquisition
+    # time and hash separate from any verified, derived per-symbol CSV.
+    counts = {s: {"rows": len(p)} for s, p in zip(symbols, parts)}
+    _check_acquisition(source["acquisition"], counts, close, now or datetime.now(timezone.utc))
+    recovered, checks = recover_session(validate_panel(raw), symbols, sessions, staging, deadline)
+    panel, coverage = _checked_panel(recovered, symbols, sessions)
+    if checks:
+        verified = staging / "verified"
+        verified.mkdir(exist_ok=True)
+        for symbol, rows in panel.groupby("symbol"):
+            primary = source["acquisition"][symbol]
+            proof = checks[symbol]
+            with _staged_csv(rows, verified) as path:
+                digest = _sha(path)
+                os.replace(path, verified / f"{symbol}.csv")
+            source["acquisition"][symbol] = {
+                "symbol": symbol, "retrieved_at_utc": proof["retrieved_at_utc"], "sha256": digest,
+                "rows": len(rows), "primary": primary, "history_recovery": proof,
+                "staged_csv": f"verified/{symbol}.csv"}
+    return panel, coverage
+
+
 def freeze(as_of: date, out: Path, *, now: datetime | None = None) -> dict:
+    deadline = clock.monotonic() + 260  # Leave time within the existing 300 s collector limit.
     observed = datetime.now(timezone.utc) if now is None else now
     start, sessions = expected_dates(as_of)
     close = closed_session(as_of, sessions, observed)
@@ -205,8 +233,11 @@ def freeze(as_of: date, out: Path, *, now: datetime | None = None) -> dict:
             item = source["acquisition"][symbol]
             if _sha(path) != item["sha256"]:
                 raise ValueError(f"Staging bytes changed since acquisition: {symbol}")
-            parts.append(_read_csv(path))
-        panel, coverage = _checked_panel(pd.concat(parts, ignore_index=True), symbols, sessions)
+            part = _read_csv(path)
+            if set(part.symbol) != {symbol}:
+                raise ValueError(f"Staging symbol mismatch: {symbol}")
+            parts.append(part)
+        panel, coverage = _assemble(parts, source, staging, symbols, sessions, deadline, close, now)
         finished = datetime.now(timezone.utc) if now is None else now
         if finished.astimezone(ET).date() != as_of:
             raise ValueError("The New York session date changed during collection")
