@@ -57,8 +57,14 @@ def run(mode, local, now):
             row["new_alerts"] = changes
             row["new_missing"] = sorted(row["missing"].keys() - previous["missing"].keys())
             row["new_issues"] = sorted(set(row["issues"]) - set(previous.get("issues", [])))
+            row["new_unobserved"] = sorted(set(row["unobserved"]) - set(previous.get("unobserved", [])))
             publish_json(path, row)
-            return {**row, "prices": {k: row["prices"][k] for k in changes}, "path": str(path)}
+            # Keep detailed tape counts and quote records in the archive.
+            summary = {k: v for k, v in row.items()
+                       if k not in ("reference_quotes", "quote_rejections", "trade_window")}
+            if "trade_window" in row:
+                summary["trade_window"] = {k: v for k, v in row["trade_window"].items() if k != "by_feed"}
+            return {**summary, "prices": {k: row["prices"][k] for k in changes}, "path": str(path)}
         if day not in calendar:
             return {"status": "holiday"}
         if now.time() < time(17, 30):

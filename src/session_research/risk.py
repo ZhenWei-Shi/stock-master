@@ -1,11 +1,11 @@
 """Monitor the last frozen exposure; the only remote operations are market-data reads."""
-from datetime import date, time, timedelta
+from datetime import date, time
 import math
 import re
-import urllib.error
 
+from .coverage import FETCH_ERRORS, checked_time, explain, failure, latest
 from .inputs import FRIES, account, receipt, source
-from .market import SYMBOL, daily_row, parse_stamp, positive, session
+from .market import SYMBOL, daily_row, positive, session
 from .pair_exposure import paired_puts
 
 
@@ -77,19 +77,44 @@ def exposure(local, previous, close=time(16)):
     return symbols, strikes, issues + incomplete
 
 
-def assess(tick, now, calendar, target, reference, strikes):
-    stamp = parse_stamp(tick["t"])
-    day, segment = session(stamp, calendar)
-    age = now - stamp
-    if day != target or segment not in ("overnight", "pre") or not timedelta(0) <= age <= timedelta(minutes=35):
-        raise ValueError("stale, future or wrong-session price")
+def _trade(tick, now, calendar, target):
+    stamp, segment, age = checked_time(tick, now, calendar, target)
+    conditions = tick.get("c", [])
+    if not isinstance(conditions, list) or not all(isinstance(c, str) for c in conditions):
+        raise ValueError("invalid trade conditions")
+    if "I" in conditions:
+        raise ValueError("odd lot")
     price = positive(tick["p"])
+    return dict(timestamp=stamp.isoformat(), session=segment, price=price, age_seconds=int(age.total_seconds()))
+
+
+def _alerts(trade, reference, strikes):
+    price = trade["price"]
     change = price / positive(reference) - 1
     # Alerts are observational. No rule here counts a stop confirmation.
     alerts = [label for label, strike in sorted(strikes.items()) if price <= strike]
-    return dict(timestamp=stamp.isoformat(), session=segment, price=price, reference=reference,
+    return dict(trade, reference=reference,
                 change=change, short_put_at_or_below=alerts, strikes=strikes,
-                move_alert=abs(change) >= .02, age_seconds=int(age.total_seconds()))
+                move_alert=abs(change) >= .02)
+
+
+def assess(tick, now, calendar, target, reference, strikes):
+    return _alerts(_trade(tick, now, calendar, target), reference, strikes)
+
+
+def _references(market, symbols, previous, close, issues):
+    try:
+        closes = market.daily(symbols, previous, close)
+    except FETCH_ERRORS as exc:
+        issues.append("previous close: " + failure(exc))
+        return {}
+    refs = {}
+    for sym in sorted(symbols):
+        try:
+            refs[sym] = daily_row(closes[sym], previous)["close"]
+        except (AttributeError, IndexError, KeyError, ValueError, TypeError, OverflowError):
+            issues.append(sym + ": invalid or missing previous close")
+    return refs
 
 
 def observe(local, now, calendar, market):
@@ -98,30 +123,42 @@ def observe(local, now, calendar, market):
         return {"status": "outside_session", "date": str(target)}
     previous = max(d for d in calendar if d < target)
     symbols, strikes, issues = exposure(local, previous, calendar[previous][1])
-    closes = market.daily(symbols, previous, calendar[previous][1])
-    prices, missing = {}, {}
+    refs = _references(market, symbols, previous, calendar[previous][1], issues)
+    trades, missing = {}, {}
     feeds = ["delayed_sip", "overnight"] if segment == "overnight" else ["delayed_sip"]
     for feed in feeds:
-        needed = symbols - prices.keys()
+        needed = symbols - trades.keys()
         if not needed:
             break
-        try:
-            ticks = market.get("trades/latest", needed, feed=feed)["trades"]
-        except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as error:
+        ticks, error = latest(market, "trades", needed, feed)
+        if error:
+            issues.append(f"{feed} trades/latest: {error}")
             for sym in needed:
-                missing.setdefault(sym, []).append(feed + ": " + type(error).__name__)
+                missing.setdefault(sym, []).append(feed + ": " + error)
             continue
         for sym in sorted(needed):
-            try:
-                ref = daily_row(closes[sym], previous)
-                item = assess(ticks[sym], now, calendar, target, ref["close"], strikes.get(sym, {}))
-            except (KeyError, ValueError, TypeError) as error:
-                missing.setdefault(sym, []).append(feed + ": " + str(error)[:100])
+            if sym not in ticks:
+                missing.setdefault(sym, []).append(feed + ": no latest trade")
                 continue
-            prices[sym] = dict(item, feed=feed)
+            try:
+                item = _trade(ticks[sym], now, calendar, target)
+            except (KeyError, ValueError, TypeError, OverflowError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else "invalid trade"
+                missing.setdefault(sym, []).append(feed + ": " + reason)
+                continue
+            trades[sym] = dict(item, feed=feed)
             missing.pop(sym, None)
+    coverage = explain(market, missing, feeds, now, calendar, target, issues)
+    prices, without_reference = {}, {}
+    for sym, trade in trades.items():
+        if sym not in refs:
+            without_reference[sym] = trade
+        else:
+            prices[sym] = _alerts(trade, refs[sym], strikes.get(sym, {}))
+    for sym in sorted(symbols - refs.keys()):
+        missing.setdefault(sym, []).append("invalid or missing previous close")
     return dict(status="partial" if missing or issues else "checked", trade_date=str(target),
-                previous=str(previous), observed_at=now.isoformat(), session=segment,
-                monitored=len(symbols), fresh=len(prices),
+                previous=str(previous), observed_at=now.isoformat(), session=segment, **coverage,
+                monitored=len(symbols), fresh=len(prices), trades_without_reference=without_reference,
                 prices=prices, missing=missing, issues=issues, exposure_basis="previous close",
                 alerts=[s for s, row in prices.items() if row["move_alert"] or row["short_put_at_or_below"]])
