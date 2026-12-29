@@ -8,7 +8,22 @@ param(
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 try {
-    $access=Import-Clixml -LiteralPath $CredentialFile
+    # The managed installation can outlive a broker account. Its old path
+    # selects the same verified market binding, never a retired broker key.
+    $wiki = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'wiki'
+    $path = [IO.Path]::GetFullPath($CredentialFile)
+    if ($path.StartsWith((Join-Path $wiki '.local\'), [StringComparison]::OrdinalIgnoreCase)) {
+        $marker = Join-Path $wiki '.local\paper-market-data\active.json'
+        $legacy = Join-Path $wiki '.local\friestrader\alpaca-paper.credential.xml'
+        if ($path -notin @($marker,$legacy) -or -not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw 'verified market binding required'
+        }
+        . (Join-Path $wiki 'stock-master\experiments\market-access.ps1')
+        $access = Get-WikiMarketAccess -WikiRoot $wiki
+        if ($access.use -cne 'market-data-only') { throw 'unverified market source' }
+    } else {
+        $access=Import-Clixml -LiteralPath $path
+    }
     if ($access.endpoint -ne 'https://paper-api.alpaca.markets') { throw 'invalid entitlement' }
     $headers=@{
         'APCA-API-KEY-ID'=(New-Object Net.NetworkCredential('', $access.api_key)).Password
