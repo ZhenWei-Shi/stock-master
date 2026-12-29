@@ -4,7 +4,7 @@ import math
 import re
 import urllib.error
 
-from .inputs import account, read, receipt, source
+from .inputs import FRIES, account, receipt, source
 from .market import SYMBOL, daily_row, parse_stamp, positive, session
 from .pair_exposure import paired_puts
 
@@ -13,7 +13,7 @@ INDEPENDENT = {"A", "B", "SPY_BUY_HOLD", "SPY_RISK", "SECTOR_EQUAL", "CASH"}
 INDEPENDENT_RULES = "8b90a020a9fd6833b8f2ef9cba6befda5b84394c1e591a206b4fb4f7123edd9e"
 
 
-def _independent_symbols(local, previous, status, fries):
+def _independent_symbols(previous, status):
     """Quarantine a verified, stale six-book snapshot without pricing stale holdings."""
     cutoff = status["closes"][-1]["session"]
     books = status["books"]
@@ -37,12 +37,6 @@ def _independent_symbols(local, previous, status, fries):
             or set(books) != INDEPENDENT
             or any(b["code"] != code or b["last_close"] != cutoff for code, b in books.items())):
         raise ValueError("invalid independent snapshot")
-    bindings = read(local / "stock-audit/account-binding.json")
-    if (fries["endpoint"].rstrip("/") != "https://paper-api.alpaca.markets"
-            or not fries["account_id"] or fries["account_id"] != bindings["new_friestrader_account_id"]
-            or fries["account_id"] == bindings["old_account_id"]
-            or parse_stamp(fries["captured_at_utc"]).date() != previous):
-        raise ValueError("second paper identity or observation date mismatch")
     last = ", ".join(sorted(symbols)) or "none"
     return set(), [f"Independent books excluded: no verified close for {previous}; "
                    f"last close {cutoff}, last-known symbols only: {last}"]
@@ -52,11 +46,14 @@ def exposure(local, previous, close=time(16)):
     record = receipt(local, previous)
     snap = account(local, record)
     books = source(local, record, "status", rf"\.local/stock-windows/{previous}/audit_close/status\.out")
-    fries = source(local, record, "fries", r"\.local/friestrader/account-\d{8}T\d{6}Z\.json")
-    independent, issues = _independent_symbols(local, previous, books, fries)
+    # source verifies the second identity for both current and stale books.
+    # The post-retirement file is calendar evidence, never a brokerage position.
+    fries = source(local, record, "fries", FRIES)
+    secondary = [] if fries.get("status") == "RETIRED_RESEARCH" else fries["positions"]
+    independent, issues = _independent_symbols(previous, books)
     strikes = {}
     symbols = {"SSO", "SPY"} | independent
-    for row in snap["alpaca"]["positions"] + fries["positions"]:
+    for row in snap["alpaca"]["positions"] + secondary:
         sym = row["symbol"]
         contract = re.fullmatch(r"([A-Z.]+)\d{6}([CP])(\d{8})", sym)
         if contract:

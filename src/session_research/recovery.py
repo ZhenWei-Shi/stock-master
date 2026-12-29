@@ -119,6 +119,19 @@ def resolve(symbol, day, start, calendar, market, cache):
     return validate_panel(frame), evidence
 
 
+def recoverable_failure(failure, day):
+    """Admit a failed SIP lookup, never a rejected independent price check."""
+    if failure.get("type") in ("CacheError", "IncompleteClose"):
+        return True
+    obs = failure.get("observations")
+    return (failure.get("type") == "ValueError" and isinstance(obs, dict)
+            and obs.get("stage") == "sip_read" and obs.get("bar_date") == str(day)
+            and failure.get("message") in ("SIP HTTP 401", "SIP HTTP 403",
+                                           "SIP access or transport unavailable")
+            and all(type(obs.get(k)) is bool for k in ("missing_close", "bad_high", "bad_low"))
+            and sum(obs[k] for k in ("missing_close", "bad_high", "bad_low")) == 1)
+
+
 def reconstruct(local, day, calendar, market, output):
     key = str(day)
     root = local / "kline-v1/forward"
@@ -156,7 +169,7 @@ def reconstruct(local, day, calendar, market, output):
     symbols = load_symbols()
     pool = (*symbols, "SPY")
     if (not 1 <= len(failed) <= 3 or len(missing) != len(failed) or not missing.issubset(pool)
-            or any(f["type"] not in ("CacheError", "IncompleteClose") for f in failed)):
+            or not all(recoverable_failure(f, day) for f in failed)):
         raise ValueError("unexpected failure scope")
     staging = root / "market" / key / "staging"
     start, sessions = expected_dates(day)
