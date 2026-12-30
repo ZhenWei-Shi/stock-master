@@ -7,6 +7,7 @@ Order status and leg fields: https://docs.alpaca.markets/us/docs/orders-at-alpac
 import hashlib
 import json
 import os
+import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -48,7 +49,14 @@ def _number(value):
 
 
 def _instant(value, day):
-    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    # Alpaca returns RFC 3339 with up to nine decimals. Python 3.10 accepts
+    # only three or six, so match newer datetime's microsecond truncation.
+    parts = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?"
+                         r"(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value, flags=re.ASCII)
+    _require(parts)
+    seconds, fraction, offset = parts.groups()
+    micros = ((fraction or "") + "000000")[:6]
+    stamp = datetime.fromisoformat(seconds + "." + micros + offset.replace("Z", "+00:00"))
     _require(stamp.utcoffset() is not None and stamp.astimezone(ET).date() == day)
     return stamp.astimezone(ET)
 

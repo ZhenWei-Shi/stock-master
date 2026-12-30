@@ -15,6 +15,22 @@ DAY = NOW.date().isoformat()
 ACCOUNT = str(uuid4())
 
 
+@pytest.mark.parametrize("suffix", ["Z", "+00:00", "-04:00"])
+@pytest.mark.parametrize("digits", range(10))
+def test_paper_timestamps_keep_zone_and_truncate_to_microseconds(suffix, digits):
+    fraction = "123456789"[:digits]
+    part = "." + fraction if digits else ""
+    hour = 16 if suffix == "-04:00" else 20
+    stamp = expiry._instant(f"{DAY}T{hour}:10:00{part}{suffix}", NOW.date())
+    assert stamp == NOW.replace(microsecond=int(fraction.ljust(6, "0")[:6]))
+
+
+@pytest.mark.parametrize("suffix", ["", ".123", ".Z", ".1234567890Z", ".1Zjunk", ".1+00:65", "Z-04:00"])
+def test_reject_invalid_paper_times(suffix):
+    with pytest.raises(ValueError):
+        expiry._instant(f"{DAY}T20:10:00{suffix}", NOW.date())
+
+
 def order(trade, credit, status, start, end):
     base = dict(type="limit", status=status, time_in_force="day", qty="1", filled_qty="0",
                 order_class="mleg", extended_hours=False,
@@ -82,6 +98,18 @@ def test_expired_and_canceled_chain_once(sample):
     assert expiry.reconcile(path, mode="paper", dry_run=False, reader=lambda day: pytest.fail("duplicate read"),
                             clock=lambda: NOW) == (0, 0)
     assert path.read_bytes() == before
+
+
+def test_close_reconciliation_with_nanosecond_clock_and_legs(sample):
+    path, _, snap = sample
+    snap["clock"]["timestamp"] = f"{DAY}T16:10:00.12345678-04:00"
+    final = snap["orders"][0]
+    for item in [final, *final["legs"]]:
+        item["submitted_at"] = f"{DAY}T15:05:02.5Z"
+        item["expired_at"] = f"{DAY}T20:00:13.071981999Z"
+    assert run(sample) == (1, 0)
+    proof = json.loads(path.read_bytes())[0]["expiry_check"]
+    assert proof["expired_at"] == f"{DAY}T16:00:13.071981-04:00"
 
 
 def test_single_attempt_and_get_only(monkeypatch, sample):
