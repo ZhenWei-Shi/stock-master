@@ -843,6 +843,17 @@ def run_scheduler(watchlist: list, account: float, mode: str = "paper",
             print(f"[OptionsWatch] {status_line()}")
         except Exception as e:
             print(f"[OptionsWatch] 运行失败：{e}")
+        # Reuse this window; never enter the trading, repricing or mirror paths.
+        if mode != "paper":
+            return
+        try:
+            from src.options_auto import _FILE
+            from src.options_expiry import reconcile
+            synced, unresolved = reconcile(_FILE, mode=mode, dry_run=False)
+            if synced or unresolved:
+                print(f"[OptionsExpiry] 过期未成交 {synced}，保留待核 {unresolved}")
+        except Exception as e:
+            print(f"[OptionsExpiry] 未能完成终态核对，保留原记录：{type(e).__name__}")
 
     def _options_auto(allow_open: bool):
         """SPY卖put价差（Alpaca模拟账户，规则见src/options_auto.py）：10:30平仓检查+开仓，
@@ -946,7 +957,9 @@ def run_scheduler(watchlist: list, account: float, mode: str = "paper",
     except Exception:
         pass
 
-    if use_telegram:
+    # A maintenance restart may suppress just this banner. Keep the bot,
+    # scheduled notifications and error messages enabled as usual.
+    if use_telegram and os.getenv("STOCK_SCHEDULER_SILENT_START") != "1":
         send_telegram(
             f"🤖 <b>TradingAgent 启动</b>\n"
             f"账户：${account:,.0f} | 模式：{mode}\n"
