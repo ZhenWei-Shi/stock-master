@@ -289,3 +289,29 @@ def test_scheduler_reuses_paper_watch_without_entering_trading(monkeypatch, mode
     monkeypatch.setattr(expiry, "reconcile", lambda p, **kw: calls.append((p, kw)) or (0, 1))
     scheduler.run_scheduler([], 0, mode=mode, use_telegram=False)
     assert calls == ([(auto._FILE, {"mode": "paper", "dry_run": False})] if enabled else [])
+
+
+@pytest.mark.parametrize("setting,banner", [(None, True), ("0", True), ("1", False)])
+def test_maintenance_start_mutes_only_the_start_banner(monkeypatch, setting, banner):
+    from src import paper_trading, scheduler
+    sent = []
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    if setting is None:
+        monkeypatch.delenv("STOCK_SCHEDULER_SILENT_START", raising=False)
+    else:
+        monkeypatch.setenv("STOCK_SCHEDULER_SILENT_START", setting)
+    monkeypatch.setattr(scheduler, "time", SimpleNamespace(sleep=stop))
+    monkeypatch.setattr(scheduler, "is_market_day", lambda: True)
+    monkeypatch.setattr(scheduler, "is_due", lambda now, h, m: (h, m) == (16, 5))
+    monkeypatch.setattr(scheduler, "load_executed", lambda day: set())
+    monkeypatch.setattr(scheduler, "save_executed", lambda *args: None)
+    monkeypatch.setattr(paper_trading, "list_positions", lambda *args: {})
+    monkeypatch.setattr(scheduler, "send_telegram", sent.append)
+    monkeypatch.setattr(scheduler, "report_cycle", lambda mode, notify: sent.append((mode, notify)))
+    scheduler.run_scheduler([], 0, mode="paper", use_telegram=True)
+    assert any("TradingAgent 启动" in msg for msg in sent if isinstance(msg, str)) is banner
+    assert ("paper", True) in sent
+    assert "已停止" in sent[-1]

@@ -957,7 +957,9 @@ def run_scheduler(watchlist: list, account: float, mode: str = "paper",
     except Exception:
         pass
 
-    if use_telegram:
+    # A maintenance restart may suppress just this banner. Keep the bot,
+    # scheduled notifications and error messages enabled as usual.
+    if use_telegram and os.getenv("STOCK_SCHEDULER_SILENT_START") != "1":
         send_telegram(
             f"🤖 <b>TradingAgent 启动</b>\n"
             f"账户：${account:,.0f} | 模式：{mode}\n"
