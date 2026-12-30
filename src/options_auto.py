@@ -451,7 +451,9 @@ def _candidate(market, sym: str, today: date, acct_value: float, bp: float | Non
             "plan": pick_spread(rows, u["spot"], today, acct_value, bp), "rows": rows}   # rows供影子样本重选
 
 
-def _open(client, trades: list, cand: dict, arm: str, vix, acct_value: float, today: date) -> str:
+def _open(client, trades: list, cand: dict, arm: str, vix, acct_value: float, today: date, *, account=None) -> str:
+    from .options_expiry import account_fingerprint
+    binding = account_fingerprint(getattr(account, "id", None))
     plan = cand["plan"]
     o = _submit_mleg(client, [(plan["short_sym"], "sell", "SELL_TO_OPEN"),
                               (plan["long_sym"], "buy", "BUY_TO_OPEN")], -plan["credit"], plan["qty"])
@@ -464,6 +466,8 @@ def _open(client, trades: list, cand: dict, arm: str, vix, acct_value: float, to
                       "above_ma200": cand["above_ma200"], "vix": vix, "account": acct_value, "dte": plan["dte"]},
           "submitted": today.isoformat(), "open_order_id": str(o.id), "status": "pending_open",
           "limit_credit": plan["credit"], "last_submit_at": datetime.now(ET).isoformat(timespec="seconds")}
+    if binding:
+        tr["paper_account_sha256"] = binding
     trades.append(tr)
     return (f"📥 <b>卖put价差挂开仓单</b>[{ARM_NAME[arm]}] {_label(tr)}（{plan['dte']}天）\n"
             f"限价贷方${plan['credit']:.2f}×{plan['qty']}张，卖出腿delta {plan['short_delta']}，"
@@ -575,7 +579,7 @@ def run(dry_run: bool = False, allow_open: bool = True, today: date | None = Non
                 elif dry_run:
                     opened_msgs.append(f"[空跑] 对照会卖{_label_plan(c)}")
                 elif session.active:
-                    opened_msgs.append(_open(client, trades, c, "control", vix, value, today))
+                    opened_msgs.append(_open(client, trades, c, "control", vix, value, today, account=acct))
                     bp = None if bp is None else bp - c["plan"]["max_loss"]
 
             # 扫描每天都跑（10:30那次），记录全部ETF的IV/RV；有空仓位才下单
@@ -606,7 +610,7 @@ def run(dry_run: bool = False, allow_open: bool = True, today: date | None = Non
                 elif dry_run:
                     opened_msgs.append(f"[空跑] 扫描会卖{_label_plan(ranked[0])}")
                 elif session.active:
-                    opened_msgs.append(_open(client, trades, ranked[0], "scan", vix, value, today))
+                    opened_msgs.append(_open(client, trades, ranked[0], "scan", vix, value, today, account=acct))
             msgs += opened_msgs
             if not dry_run and session.active:
                 def _shadow_open(sh):
