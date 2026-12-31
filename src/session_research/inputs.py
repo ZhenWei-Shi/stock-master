@@ -4,10 +4,20 @@ import hashlib
 import json
 import re
 
-from .market import parse_stamp
+from .market import ET, parse_stamp
 
 FRIES = r"\.local/friestrader/account-\d{8}T\d{6}Z(?:-research)?\.json"
 PAPER = "https://paper-api.alpaca.markets"
+
+# Same bounded NYSE table as the producer's independent-sim/calendar_data.py.
+# https://www.nyse.com/markets/hours-calendars
+# A missing row in the frozen research calendar alone never establishes a holiday.
+_CLOSED = set((
+    "2026-01-01 2026-01-19 2026-02-16 2026-04-03 2026-05-25 2026-06-19 2026-07-03 "
+    "2026-09-07 2026-11-26 2026-12-25 2027-01-01 2027-01-18 2027-02-15 2027-03-26 "
+    "2027-05-31 2027-06-18 2027-07-05 2027-09-06 2027-11-25 2027-12-24"
+).split())
+_EARLY = {"2026-11-27", "2026-12-24", "2027-11-26"}
 
 
 def read(path):
@@ -85,6 +95,8 @@ def _verify_fries(local, record, path, snap):
 
 def receipt(local, day):
     path = local / "stock-windows" / str(day) / "audit_close" / "receipt.json"
+    if path.resolve() != path.absolute():
+        raise ValueError("invalid closing receipt path")
     record = read(path)
     if (record["date_et"] != str(day) or record["phase"] != "audit_close"
             or record["state"] not in ("partial", "completed")
@@ -116,20 +128,70 @@ def calendar_from(rows):
     return result
 
 
+def _hours(day):
+    if day.year not in (2026, 2027):
+        raise ValueError("outside verified NYSE table")
+    if day.weekday() >= 5 or str(day) in _CLOSED:
+        return None
+    return time(9, 30), time(13 if str(day) in _EARLY else 16)
+
+
+def _check_skip(local, day, now):
+    folder = local / "stock-windows" / str(day) / "audit_close"
+    path = folder / "receipt.json"
+    if path.resolve() != path.absolute():
+        raise ValueError("invalid holiday path")
+    if not folder.exists():
+        return  # Independently known closed day, no window was claimed.
+    if not path.is_file() or str(day) not in _CLOSED:
+        raise ValueError("unexpected or unfinished holiday window")
+    doc = read(path)
+    if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
+            or doc.get("date_et") != str(day) or doc.get("phase") != "audit_close"
+            or doc.get("state") != "holiday_skip" or doc.get("previous_session", False) is not None
+            or doc.get("steps") != {} or "paired" in doc
+            or not all(isinstance(doc.get(k), str) for k in ("started_utc", "ended_utc"))):
+        raise ValueError("invalid holiday closing receipt")
+    start, end = parse_stamp(doc["started_utc"]), parse_stamp(doc["ended_utc"])
+    if (start.date() != day or end.date() != day or not start <= end <= now
+            or not time(17, 15) <= start.time() < time(17, 17) or end.time() >= time(18)):
+        raise ValueError("invalid holiday receipt time")
+
+
 def _research_calendar(local, now):
-    # Only trust the close window's hash-bound copy. Do not pick an unbound file
-    # by mtime, skip a corrupt receipt or reuse a pre-retirement broker calendar.
-    for days in range(5):
-        day = now.date() - timedelta(days=days)
-        if (local / "stock-windows" / str(day) / "audit_close/receipt.json").is_file():
-            snap = source(local, receipt(local, day), "fries", FRIES)
-            if snap.get("status") != "RETIRED_RESEARCH":
-                raise ValueError("no bound research calendar")
-            return snap
+    # Resolve the exact last due session first. Never search past a failed or
+    # missing trading-day close, even if an older snapshot is still fresh.
+    today = now.date()
+    last_due = today - timedelta(days=int(now.time() < time(17, 15)))
+    for offset in range(5):
+        day = last_due - timedelta(days=offset)
+        if _hours(day) is None:
+            _check_skip(local, day, now)
+            continue
+        if not (local / "stock-windows" / str(day) / "audit_close/receipt.json").is_file():
+            raise ValueError("missing required trading-day close")
+        record = receipt(local, day)
+        if parse_stamp(record["ended_utc"]) > now:
+            raise ValueError("closing evidence from the future")
+        snap = source(local, record, "fries", FRIES)
+        if snap.get("status") != "RETIRED_RESEARCH":
+            raise ValueError("no bound research calendar")
+        calendar = calendar_from(snap["calendar"])
+        target = today + timedelta(days=int(now.time() >= time(21)))
+        if not min(calendar) <= day <= target <= max(calendar):
+            raise ValueError("outside research calendar coverage")
+        for i in range((target - day).days + 1):
+            check = day + timedelta(days=i)
+            if calendar.get(check) != _hours(check):
+                raise ValueError("research calendar conflicts with NYSE table")
+        return snap
     raise ValueError("no recent closing receipt for research calendar")
 
 
 def schedule(local, now):
+    if now.utcoffset() is None:
+        raise ValueError("missing timezone")
+    now = now.astimezone(ET)
     folder = local / "friestrader"
     if (any((folder / name).exists() for name in ("retirement-v1.json", "retirement-v1.lock"))
             or any(folder.glob("account-????????T??????Z-research.json"))):

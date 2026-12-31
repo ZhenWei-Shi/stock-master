@@ -1,11 +1,11 @@
-"""Synthetic receipts only. Use the normal lock, publication and summary code."""
+"""Synthetic alert sequences exercise publication independently of scheduler cadence."""
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
 
 import pytest
 
-from src.session_research import __main__ as job
+from src.session_research.night_slot import archive
 from src.session_research.market import ET
 from src.session_research.risk import _alerts
 
@@ -19,9 +19,7 @@ def tick(price=99, strikes=PAIR):
 
 
 @pytest.fixture
-def run(tmp_path, monkeypatch):
-    monkeypatch.setattr(job, "schedule", lambda *_: {})
-    monkeypatch.setattr(job, "Market", lambda: None)
+def run(tmp_path):
 
     def sample(hour, prices, missing=(), issues=(), **extra):
         now = START + timedelta(hours=hour)
@@ -31,8 +29,7 @@ def run(tmp_path, monkeypatch):
                        observed_at=now.isoformat(), trade_date=str(day), prices=prices,
                        missing={s: ["no fresh trade"] for s in missing}, unobserved=list(missing),
                        issues=list(issues), alerts=alerts, **extra)
-        monkeypatch.setattr(job, "observe", lambda *_: receipt)
-        return job.run("night", tmp_path, now)
+        return archive(tmp_path, now, receipt)
     return sample
 
 
