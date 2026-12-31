@@ -118,5 +118,6 @@ def test_night_report_partial_even_with_all_prices_and_issue_is_not_repeated(tmp
     assert first["new_alerts"] == ["TLT"] and first["prices"]["TLT"]["short_put_at_or_below"]
     assert "XLP" not in json.loads(Path(first["path"]).read_bytes())["prices"]
     second = job.run("night", local, NOW + timedelta(minutes=1))
-    assert second["status"] == "partial" and second["issues"] == first["issues"]
+    assert second["status"] == "already_recorded" and second["prior_status"] == "partial"
+    assert second["path"] == first["path"]
     assert not second["new_issues"] and not second["new_alerts"]

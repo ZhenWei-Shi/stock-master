@@ -1,5 +1,6 @@
 """Monitor the last frozen exposure; the only remote operations are market-data reads."""
 from datetime import date, time
+from decimal import Decimal
 import math
 import re
 
@@ -14,29 +15,41 @@ INDEPENDENT_RULES = "8b90a020a9fd6833b8f2ef9cba6befda5b84394c1e591a206b4fb4f7123
 
 
 def _independent_symbols(previous, status):
-    """Quarantine a verified, stale six-book snapshot without pricing stale holdings."""
-    cutoff = status["closes"][-1]["session"]
+    """Verify every book's identity before considering the date or any holdings."""
+    if (not isinstance(status, dict) or status.get("mode") != "local_paper"
+            or status.get("initialized") is not True or status.get("rules_hash") != INDEPENDENT_RULES
+            or not isinstance(status.get("books"), dict) or set(status["books"]) != INDEPENDENT
+            or not isinstance(status.get("closes"), list)):
+        raise ValueError("invalid independent snapshot")
     books = status["books"]
-    symbols = set()
-    for book in books.values():
-        if book.get("last_close", cutoff) != cutoff:
+    if any(not isinstance(b, dict) or b.get("code") != code or not isinstance(b.get("positions"), dict)
+           for code, b in books.items()):
+        raise ValueError("invalid independent book")
+    closes = status["closes"]
+    if not closes:
+        return set(), [f"Independent books excluded: no close history for {previous}"]
+    if not isinstance(closes[-1], dict) or not isinstance(closes[-1].get("session"), str):
+        raise ValueError("invalid independent close")
+    cutoff = date.fromisoformat(closes[-1]["session"])
+    if cutoff > previous or str(cutoff) != closes[-1]["session"]:
+        raise ValueError("invalid independent close date")
+    symbols, excluded = set(), []
+    for code, book in sorted(books.items()):
+        stamp = book.get("last_close")
+        if not isinstance(stamp, str) or date.fromisoformat(stamp).isoformat() != stamp or stamp > str(cutoff):
             raise ValueError("inconsistent independent close dates")
+        if stamp != str(cutoff):
+            excluded.append(code)
         for sym, qty in book["positions"].items():
-            if (not SYMBOL.fullmatch(sym) or type(qty) not in (int, float)
+            if (not isinstance(sym, str) or not SYMBOL.fullmatch(sym) or type(qty) not in (int, float)
                     or not math.isfinite(qty) or qty < 0):
                 raise ValueError("invalid independent position")
-            if qty:
+            if qty and stamp == str(cutoff):
                 symbols.add(sym)
-    if cutoff == str(previous):
+    if cutoff == previous:
+        if excluded:
+            return symbols, [f"Independent books excluded: no verified close for {previous}: {', '.join(excluded)}"]
         return symbols, []
-
-    # A late close in a correctly bound status file is distinct from a missing,
-    # malformed, wrong-account or tampered source. The latter still fail closed.
-    if (date.fromisoformat(cutoff) >= previous or status["mode"] != "local_paper"
-            or status["initialized"] is not True or status["rules_hash"] != INDEPENDENT_RULES
-            or set(books) != INDEPENDENT
-            or any(b["code"] != code or b["last_close"] != cutoff for code, b in books.items())):
-        raise ValueError("invalid independent snapshot")
     last = ", ".join(sorted(symbols)) or "none"
     return set(), [f"Independent books excluded: no verified close for {previous}; "
                    f"last close {cutoff}, last-known symbols only: {last}"]
@@ -45,12 +58,16 @@ def _independent_symbols(previous, status):
 def exposure(local, previous, close=time(16)):
     record = receipt(local, previous)
     snap = account(local, record)
-    books = source(local, record, "status", rf"\.local/stock-windows/{previous}/audit_close/status\.out")
     # source verifies the second identity for both current and stale books.
     # The post-retirement file is calendar evidence, never a brokerage position.
     fries = source(local, record, "fries", FRIES)
     secondary = [] if fries.get("status") == "RETIRED_RESEARCH" else fries["positions"]
-    independent, issues = _independent_symbols(previous, books)
+    if (record.get("state") == "partial"
+            and record.get("steps", {}).get("status", {}).get("state") == "failed"):
+        independent, issues = set(), [f"Independent books excluded: status step failed for {previous}"]
+    else:
+        books = source(local, record, "status", rf"\.local/stock-windows/{previous}/audit_close/status\.out")
+        independent, issues = _independent_symbols(previous, books)
     strikes = {}
     symbols = {"SSO", "SPY"} | independent
     for row in snap["alpaca"]["positions"] + secondary:
@@ -77,6 +94,26 @@ def exposure(local, previous, close=time(16)):
     return symbols, strikes, issues + incomplete
 
 
+def exposure_summary(local, day, close):
+    """Read the very same bound inputs as night observation, without fetching prices."""
+    base = dict(day=str(day), close=close.strftime("%H:%M"))
+    try:
+        if day.weekday() >= 5 or close not in (time(13), time(16)):
+            raise ValueError("invalid closing session")
+        symbols, strikes, issues = exposure(local, day, close)
+        if (not all(isinstance(s, str) and SYMBOL.fullmatch(s) for s in symbols)
+                or not set(strikes) <= symbols
+                or not all(positive(k) > 0 for group in strikes.values() for k in group.values())):
+            raise ValueError("invalid exposure")
+        causes = sorted({"independent_gap" if issue.startswith("Independent books")
+                         else "paired_gap" if issue.startswith("paired shadow")
+                         else "invalid_exposure" for issue in issues})
+        return dict(base, status="partial" if causes else "verified", monitored=len(symbols),
+                    independent="partial" if "independent_gap" in causes else "verified", issues=causes)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, OverflowError):
+        return dict(base, status="unavailable", monitored=0, independent="unavailable", issues=["invalid_exposure"])
+
+
 def _trade(tick, now, calendar, target):
     stamp, segment, age = checked_time(tick, now, calendar, target)
     conditions = tick.get("c", [])
@@ -93,9 +130,10 @@ def _alerts(trade, reference, strikes):
     change = price / positive(reference) - 1
     # Alerts are observational. No rule here counts a stop confirmation.
     alerts = [label for label, strike in sorted(strikes.items()) if price <= strike]
+    observed, baseline = Decimal(str(price)), Decimal(str(reference))
     return dict(trade, reference=reference,
                 change=change, short_put_at_or_below=alerts, strikes=strikes,
-                move_alert=abs(change) >= .02)
+                move_alert=abs(observed - baseline) * 100 >= baseline * 2)
 
 
 def assess(tick, now, calendar, target, reference, strikes):
@@ -160,8 +198,10 @@ def observe(local, now, calendar, market):
             prices[sym] = _alerts(trade, refs[sym], strikes.get(sym, {}))
     for sym in sorted(symbols - refs.keys()):
         missing.setdefault(sym, []).append("invalid or missing previous close")
+    unassessed = {sym: sorted(book) for sym, book in strikes.items() if book and sym not in prices}
     return dict(status="partial" if missing or issues else "checked", trade_date=str(target),
                 previous=str(previous), observed_at=now.isoformat(), session=segment, **coverage,
                 monitored=len(symbols), fresh=len(prices), paired_exposure=paired, trades_without_reference=without_reference,
                 prices=prices, missing=missing, issues=issues, exposure_basis="previous close",
+                unassessed_puts=unassessed,
                 alerts=[s for s, row in prices.items() if row["move_alert"] or row["short_put_at_or_below"]])

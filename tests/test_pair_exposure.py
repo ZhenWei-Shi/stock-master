@@ -21,6 +21,13 @@ for name, sym, high, low in (("fixed_tlt", "TLT", 97, 95), ("scan", "ABC", 42, 4
                                "long_sym": f"{sym}270115P{low*1000:08d}"}}
 
 
+def independent(positions):
+    return dict(mode="local_paper", initialized=True, rules_hash=risk.INDEPENDENT_RULES,
+                closes=[{"session": str(DAY)}], books={
+                    code: dict(code=code, last_close=str(DAY), positions=positions if code == "B" else {})
+                    for code in risk.INDEPENDENT})
+
+
 def put_file(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
@@ -77,7 +84,7 @@ def test_unverified_pair_is_partial_while_independent_symbols_are_monitored(tmp_
         "alpaca": {"positions": []}, "files": {"claude_fund_book.json": {"data": {"shares": {}}},
         "etf_momentum_book.json": {"data": {"holdings": {}}}, "options_shadow.json": {"data": []}}})
     monkeypatch.setattr(risk, "source", lambda _, __, step, ___: {"positions": []} if step == "fries"
-                        else {"closes": [{"session": str(DAY)}], "books": {"b": {"positions": {"XYZ": 1}}}})
+                        else independent({"XYZ": 1}))
     now = datetime.combine(DAY, time(21, 40), ET)
     row = {"t": str(DAY) + "T00:00:00-05:00", "o": 100, "h": 100, "l": 100, "c": 100, "v": 100}
     client = SimpleNamespace(daily=lambda syms, *_: {s: [row] for s in syms},
@@ -287,14 +294,14 @@ def test_review_same_strike_monitors_both_arms_and_alerts_once_per_crossing(tmp_
         "alpaca": {"positions": []}, "files": {"claude_fund_book.json": {"data": {"shares": {}}},
         "etf_momentum_book.json": {"data": {"holdings": {}}}, "options_shadow.json": {"data": []}}})
     monkeypatch.setattr(risk, "source", lambda _, __, step, ___: {"positions": []} if step == "fries"
-                        else {"closes": [{"session": str(DAY)}], "books": {}})
+                        else independent({}))
     monkeypatch.setattr(night, "schedule", lambda *_: {d: (time(9, 30), CLOSE) for d in (DAY, NEXT)})
     bar = dict(t=f"{DAY}T00:00:00-05:00", o=98, h=98, l=98, c=98, v=10)
     now = datetime.combine(DAY, time(21, 45), ET)
     client = SimpleNamespace(daily=lambda syms, *_: {s: [bar] for s in syms})
     monkeypatch.setattr(night, "Market", lambda: client)
     for i, (price, expected) in enumerate(((97, ["TLT"]), (97, []), (98, []), (96.99, ["TLT"]))):
-        stamp = now + timedelta(seconds=i)
+        stamp = now + timedelta(hours=i * 3)
         client.get = lambda _, syms, **kw: {"trades": {
             s: {"t": stamp.isoformat(), "p": price if s == "TLT" else 98} for s in syms}}
         result = night.run("night", local, stamp)

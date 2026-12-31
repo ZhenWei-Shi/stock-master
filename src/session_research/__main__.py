@@ -7,10 +7,11 @@ import sys
 
 from ..factor_lab.publication import publish_json, replace_json
 from ..kline_market import _archive_lock
-from .alert_history import STAMP, annotate_alerts
+from .alert_history import STAMP
+from .night_slot import once, window
 from .auction import closing_check
 from .inputs import account, receipt, schedule
-from .market import ET, Market
+from .market import ET, Market, session
 from .recovery import reconstruct
 from .risk import observe
 from .segments import segment_report
@@ -34,25 +35,22 @@ def close(local, day, calendar, market, output):
     return {"date": str(day), "source": record["status"], "groups": {k: record["groups"][k] for k in "ABC"}}
 
 
-def run(mode, local, now):
+def run(mode, local, now, *, clock=None):
     output = local / "extended-session-watch"
     output.mkdir(parents=True, exist_ok=True)
     calendar = schedule(local, now)
     day = now.date()
     with _archive_lock(output / ".research.lock"):
         if mode == "night":
-            row = observe(local, now, calendar, Market())
-            if row["status"] == "outside_session":
-                return row
-            path = output / "risk" / row["trade_date"] / (now.strftime(STAMP) + ".json")
-            annotate_alerts(path, row)
-            publish_json(path, row)
-            # Keep detailed tape counts and quote records in the archive.
-            summary = {k: v for k, v in row.items()
-                       if k not in ("reference_quotes", "quote_rejections", "trade_window")}
-            if "trade_window" in row:
-                summary["trade_window"] = {k: v for k, v in row["trade_window"].items() if k != "by_feed"}
-            return {**summary, "prices": {k: row["prices"][k] for k in row["new_alerts"]}, "path": str(path)}
+            if clock is not None:
+                locked = clock()
+                if locked < now or window(locked) != window(now):
+                    return {"status": "outside_window"}
+                now = locked
+            target, segment = session(now, calendar)
+            if segment not in ("overnight", "pre"):
+                return {"status": "outside_session", "date": str(target)}
+            return once(output, now, lambda: observe(local, now, calendar, Market()))
         if day not in calendar:
             return {"status": "holiday"}
         if now.time() < time(17, 30):
@@ -128,16 +126,19 @@ def _night_failure(local, now, error):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["close", "night", "study", "pair-check"])
+    parser.add_argument("mode", choices=["close", "night", "study", "pair-check", "exposure-check"])
     parser.add_argument("--local", type=Path, required=True)
     parser.add_argument("--day")
     parser.add_argument("--close", choices=("13:00", "16:00"))
     args = parser.parse_args()
-    if args.mode == "pair-check":
+    if args.mode in ("pair-check", "exposure-check"):
         from datetime import date
-        from .pair_exposure import readback
+        if args.mode == "pair-check":
+            from .pair_exposure import readback
+        else:
+            from .risk import exposure_summary as readback
         if not args.day or not args.close:
-            parser.error("pair-check requires a trading date and verified close")
+            parser.error("a trading date and verified close are required")
         result = readback(args.local.resolve(), date.fromisoformat(args.day), time.fromisoformat(args.close))
         print(json.dumps(result, allow_nan=False))
         return 0 if result["status"] == "verified" else 2
@@ -145,13 +146,15 @@ def main():
         parser.error("scheduled windows use the live clock")
     local, now = args.local.resolve(), datetime.now(ET)
     try:
-        result = run(args.mode, local, now)
+        result = run(args.mode, local, now, clock=lambda: datetime.now(ET))
     except Exception as exc:
         if args.mode != "night":
             raise
         print(json.dumps(_night_failure(local, now, exc)))
         return 3
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    if result["status"] in ("outside_window", "uncertain"):
+        return 3
     return 2 if result["status"] == "partial" else 0
 
 
