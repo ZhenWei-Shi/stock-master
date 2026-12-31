@@ -1,4 +1,4 @@
-"""Read the two frozen closing-report formats used by the paired short-put experiment."""
+"""Read frozen closing evidence for the paired short-put experiment."""
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import PurePosixPath
 import hashlib
@@ -24,9 +24,29 @@ def _closing_view(day, slot, stamp, arms, previous, start):
     return arms
 
 
-def _source_arms(local, sources, previous, start):
-    # Compact reports cite raw recordings. Read only the registered closing slot.
+def _bound_doc(path, digest, label):
+    if path.resolve() != path.absolute():
+        raise ValueError(label + " path redirected")
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raise ValueError(label + " missing") from None
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(label + " hash mismatch")
+    doc = json.loads(raw)
+    if not isinstance(doc, dict):
+        raise ValueError(label + " is not an object")
+    return doc
+
+
+def _in_slot(name, start):
     prefix = start.astimezone(timezone.utc).strftime("%Y%m%dT%H")
+    match = re.fullmatch(prefix + r"([0-5][0-9])[0-5][0-9][0-9]{0,7}Z\.json", name)
+    return match and start.minute <= int(match[1]) < start.minute + 5
+
+
+def _source_arms(local, sources, previous, start):
+    # Read only the registered closing slot, never the latest file on disk.
     records = []
     if not isinstance(sources, dict):
         raise ValueError("missing receipt source map")
@@ -34,23 +54,84 @@ def _source_arms(local, sources, previous, start):
         path = PurePosixPath(name.replace("\\", "/"))
         if path.parent.as_posix() != ".local/tlt-pair/forward/receipts":
             raise ValueError("unexpected paired receipt source")
-        match = re.fullmatch(prefix + r"(\d{2})\d{2}\d{0,7}Z\.json", path.name)
-        if match and start.minute <= int(match[1]) < start.minute + 5:
+        if _in_slot(path.name, start):
             records.append((path.name, digest))
     if len(records) != 1:
         raise ValueError("missing or ambiguous final source receipt")
     name, digest = records[0]
-    raw = (local / "tlt-pair" / "forward" / "receipts" / name).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError("closing source receipt hash mismatch")
-    record = json.loads(raw)
-    if (not isinstance(record, dict) or record.get("day") != str(previous)
+    record = _bound_doc(local / "tlt-pair/forward/receipts" / name, digest, "closing source receipt")
+    if (record.get("day") != str(previous)
             or record.get("slot") != start.strftime("%H:%M") or record.get("status") not in ("recorded", "partial")):
         raise ValueError("invalid final source receipt")
     result = record.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("arms"), dict):
         raise ValueError("final source receipt has no arm map")
     return result["arms"], record["status"] == "partial" or result.get("gaps") != {}
+
+
+def _review_arms(local, previous, start, have_status):
+    # This review is an index, never a position snapshot. Bind both inputs to
+    # the same audit before opening the one registered final observation.
+    folder = local / "stock-audit" / previous.strftime("close-review-%Y%m%d")
+    path = folder / "verification.json"
+    if not path.exists():
+        if have_status:
+            return None
+        raise ValueError("missing pair status and close verification")
+    if path.resolve() != path.absolute():
+        raise ValueError("close verification path redirected")
+    proof = read(path)
+    if not isinstance(proof, dict):
+        raise ValueError("invalid close verification")
+    if "paired" not in proof and have_status:
+        return None  # Older reviews may contain unrelated aggregate statistics.
+    if (proof.get("phase") != "audit_close" or proof.get("decision") != "consume_stock_window"
+            or not isinstance(proof.get("nominal"), str)):
+        raise ValueError("mismatched close verification")
+    nominal = parse_stamp(proof["nominal"])
+    receipt = _bound_doc(local / "stock-windows" / str(previous) / "audit_close/receipt.json",
+                         proof.get("receipt_sha256"), "close receipt")
+    if (receipt.get("date_et") != str(previous) or receipt.get("phase") != "audit_close"
+            or receipt.get("state") not in ("completed", "partial") or receipt["state"] != proof.get("state")
+            or not isinstance(receipt.get("ended_utc"), str)):
+        raise ValueError("wrong or unfinished close receipt")
+    end = parse_stamp(receipt["ended_utc"])
+    if (not start <= nominal <= end or end.date() != previous
+            or proof.get("native_end", receipt["ended_utc"]) != receipt["ended_utc"]):
+        raise ValueError("mismatched closing window times")
+    check = _bound_doc(folder / "pair-check.json", proof.get("paired"), "paired review")
+    return _review_rows(local, check, previous, start)
+
+
+def _review_rows(local, check, previous, start):
+    rows = check.get("rows")
+    if (check.get("day") != str(previous) or check.get("sqlite_read_only") is not True
+            or not isinstance(rows, list) or not rows or type(check.get("matching_payloads")) is not int
+            or check["matching_payloads"] != len(rows)):
+        raise ValueError("unverified paired review rows")
+
+    sources, slots = {}, set()
+    final = None
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("path"), str)
+                or not isinstance(row.get("observed"), str) or not isinstance(row.get("slot"), str)
+                or not re.fullmatch(r"[0-9]{2}:[0-9]{2}", row["slot"])):
+            raise ValueError("invalid paired review row")
+        name = row["path"].replace("\\", "/")
+        slot = datetime.combine(previous, time.fromisoformat(row["slot"]), ET)
+        stamp = parse_stamp(row["observed"])
+        if (slot > start or slot in slots or name in sources or not _in_slot(PurePosixPath(name).name, slot)
+                or not isinstance(row.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
+                or not slot <= stamp < slot + timedelta(minutes=5)):
+            raise ValueError("invalid or duplicate paired review row")
+        slots.add(slot)
+        sources[name] = row["sha256"]
+        if slot == start:
+            final = row
+    if final is None:
+        raise ValueError("missing final paired review row")
+    arms, partial = _source_arms(local, sources, previous, start)
+    return arms, partial or final.get("gaps") != {}
 
 
 def _short_put(arms, arm, previous):
@@ -88,7 +169,10 @@ def paired_puts(local, previous, close):
     path = local / "stock-audit" / ("close-" + previous.strftime("%Y%m%d")) / "pair-status.json"
     start = datetime.combine(previous, time(13, 5) if close == time(13) else time(15, 30), ET)
     try:
-        doc = read(path)
+        if path.resolve() != path.absolute():
+            raise ValueError("paired status path redirected")
+        have_status = path.exists()
+        doc = read(path) if have_status else {}
         if not isinstance(doc, dict):
             raise ValueError("closing report is not an object")
         views = []
@@ -112,9 +196,14 @@ def paired_puts(local, previous, close):
             raw_arms, raw_partial = _source_arms(local, doc.get("sources"), previous, start)
             views.append(raw_arms)
             partial = partial or raw_partial
-        if not views:
+        if have_status and not views:
             raise ValueError("unrecognized closing report format")
-    except (ValueError, OSError) as exc:
+        review = _review_arms(local, previous, start, have_status)
+        if review is not None:
+            raw_arms, raw_partial = review
+            views.append(raw_arms)
+            partial = partial or raw_partial
+    except (ValueError, OSError, OverflowError) as exc:
         reason = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
         return {}, ["paired shadow positions unavailable: " + reason]
 
