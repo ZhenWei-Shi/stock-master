@@ -7,8 +7,9 @@ import sys
 
 from ..factor_lab.publication import publish_json, replace_json
 from ..kline_market import _archive_lock
+from .alert_history import STAMP, annotate_alerts
 from .auction import closing_check
-from .inputs import account, read, receipt, schedule
+from .inputs import account, receipt, schedule
 from .market import ET, Market
 from .recovery import reconstruct
 from .risk import observe
@@ -43,28 +44,15 @@ def run(mode, local, now):
             row = observe(local, now, calendar, Market())
             if row["status"] == "outside_session":
                 return row
-            path = output / "risk" / row["trade_date"] / (now.strftime("%Y%m%dT%H%M%S%z") + ".json")
-            earlier = sorted(path.parent.glob("*.json"))
-            previous = read(earlier[-1]) if earlier else {"prices": {}, "missing": {}}
-            changes = []
-            for s in row["alerts"]:
-                prior = previous["prices"].get(s, {})
-                current = row["prices"][s]
-                if (current["short_put_at_or_below"] != prior.get("short_put_at_or_below", [])
-                        or current["move_alert"] != prior.get("move_alert", False)
-                        or (current["move_alert"] and current["change"] * prior.get("change", 0) < 0)):
-                    changes.append(s)
-            row["new_alerts"] = changes
-            row["new_missing"] = sorted(row["missing"].keys() - previous["missing"].keys())
-            row["new_issues"] = sorted(set(row["issues"]) - set(previous.get("issues", [])))
-            row["new_unobserved"] = sorted(set(row["unobserved"]) - set(previous.get("unobserved", [])))
+            path = output / "risk" / row["trade_date"] / (now.strftime(STAMP) + ".json")
+            annotate_alerts(path, row)
             publish_json(path, row)
             # Keep detailed tape counts and quote records in the archive.
             summary = {k: v for k, v in row.items()
                        if k not in ("reference_quotes", "quote_rejections", "trade_window")}
             if "trade_window" in row:
                 summary["trade_window"] = {k: v for k, v in row["trade_window"].items() if k != "by_feed"}
-            return {**summary, "prices": {k: row["prices"][k] for k in changes}, "path": str(path)}
+            return {**summary, "prices": {k: row["prices"][k] for k in row["new_alerts"]}, "path": str(path)}
         if day not in calendar:
             return {"status": "holiday"}
         if now.time() < time(17, 30):
@@ -114,12 +102,55 @@ def run(mode, local, now):
         return result
 
 
+def _night_failure(local, now, error):
+    """Keep exceptions out of the business archive and never persist provider details."""
+    from urllib.error import HTTPError
+    if isinstance(error, HTTPError) and error.code in (401, 403):
+        reason = "auth_rejected"
+    elif isinstance(error, FileNotFoundError):
+        reason = "missing_input"
+    elif isinstance(error, (ValueError, TypeError, KeyError, IndexError)):
+        reason = "verification_failed"
+    elif isinstance(error, HTTPError):
+        reason = "market_error"
+    else:
+        reason = "unexpected_error"
+    proof = dict(mode="night", status="failed", observed_at=now.isoformat(), reason=reason)
+    path = local / "extended-session-watch/failures" / str(now.date()) / (now.strftime(STAMP) + ".json")
+    try:
+        if path.resolve() != path:
+            raise ValueError("unexpected path")
+        publish_json(path, proof)
+    except (OSError, ValueError, RuntimeError):
+        return dict(proof, diagnostic_saved=False)
+    return dict(proof, diagnostic_saved=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["close", "night", "study"])
+    parser.add_argument("mode", choices=["close", "night", "study", "pair-check"])
     parser.add_argument("--local", type=Path, required=True)
+    parser.add_argument("--day")
+    parser.add_argument("--close", choices=("13:00", "16:00"))
     args = parser.parse_args()
-    result = run(args.mode, args.local.resolve(), datetime.now(ET))
+    if args.mode == "pair-check":
+        from datetime import date
+        from .pair_exposure import readback
+        if not args.day or not args.close:
+            parser.error("pair-check requires a trading date and verified close")
+        result = readback(args.local.resolve(), date.fromisoformat(args.day), time.fromisoformat(args.close))
+        print(json.dumps(result, allow_nan=False))
+        return 0 if result["status"] == "verified" else 2
+    if args.day or args.close:
+        parser.error("scheduled windows use the live clock")
+    local, now = args.local.resolve(), datetime.now(ET)
+    try:
+        result = run(args.mode, local, now)
+    except Exception as exc:
+        if args.mode != "night":
+            raise
+        print(json.dumps(_night_failure(local, now, exc)))
+        return 3
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     return 2 if result["status"] == "partial" else 0
 

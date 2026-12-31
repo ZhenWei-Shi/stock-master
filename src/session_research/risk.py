@@ -6,7 +6,7 @@ import re
 from .coverage import FETCH_ERRORS, checked_time, explain, failure, latest
 from .inputs import FRIES, account, receipt, source
 from .market import SYMBOL, daily_row, positive, session
-from .pair_exposure import paired_puts
+from .pair_exposure import coverage as pair_coverage, paired_puts
 
 
 INDEPENDENT = {"A", "B", "SPY_BUY_HOLD", "SPY_RISK", "SECTOR_EQUAL", "CASH"}
@@ -123,6 +123,9 @@ def observe(local, now, calendar, market):
         return {"status": "outside_session", "date": str(target)}
     previous = max(d for d in calendar if d < target)
     symbols, strikes, issues = exposure(local, previous, calendar[previous][1])
+    paired = pair_coverage({label[5:]: (symbol, strike) for symbol, book in strikes.items()
+                            for label, strike in book.items() if label.startswith("pair-")},
+                           [issue for issue in issues if issue.startswith("paired shadow")])
     refs = _references(market, symbols, previous, calendar[previous][1], issues)
     trades, missing = {}, {}
     feeds = ["delayed_sip", "overnight"] if segment == "overnight" else ["delayed_sip"]
@@ -159,6 +162,6 @@ def observe(local, now, calendar, market):
         missing.setdefault(sym, []).append("invalid or missing previous close")
     return dict(status="partial" if missing or issues else "checked", trade_date=str(target),
                 previous=str(previous), observed_at=now.isoformat(), session=segment, **coverage,
-                monitored=len(symbols), fresh=len(prices), trades_without_reference=without_reference,
+                monitored=len(symbols), fresh=len(prices), paired_exposure=paired, trades_without_reference=without_reference,
                 prices=prices, missing=missing, issues=issues, exposure_basis="previous close",
                 alerts=[s for s, row in prices.items() if row["move_alert"] or row["short_put_at_or_below"]])

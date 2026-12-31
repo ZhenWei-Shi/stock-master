@@ -5,12 +5,14 @@ import hashlib
 import json
 import re
 
-from .inputs import read
+from .inputs import read, receipt
 from .market import ET, SYMBOL, parse_stamp
 
 
 ARMS = ("fixed_tlt", "scan")
 OCC = re.compile(r"([A-Z][A-Z0-9.\-]*?)(\d{6})([CP])(\d{8})")
+SLOTS = ("09:45", "10:30", "11:05", "11:35", "12:05", "12:35", "13:05",
+         "13:35", "14:10", "14:35", "15:05", "15:30")
 
 
 def _closing_view(day, slot, stamp, arms, previous, start):
@@ -45,7 +47,7 @@ def _in_slot(name, start):
     return match and start.minute <= int(match[1]) < start.minute + 5
 
 
-def _source_arms(local, sources, previous, start):
+def _source_result(local, sources, previous, start):
     # Read only the registered closing slot, never the latest file on disk.
     records = []
     if not isinstance(sources, dict):
@@ -66,7 +68,12 @@ def _source_arms(local, sources, previous, start):
     result = record.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("arms"), dict):
         raise ValueError("final source receipt has no arm map")
-    return result["arms"], record["status"] == "partial" or result.get("gaps") != {}
+    return result, record["status"] == "partial" or result.get("gaps") != {}
+
+
+def _source_arms(local, sources, previous, start):
+    result, partial = _source_result(local, sources, previous, start)
+    return result["arms"], partial
 
 
 def _review_arms(local, previous, start, have_status):
@@ -164,19 +171,72 @@ def _short_put(arms, arm, previous):
     return sym, strikes[0], strikes[1], expiry, pos["qty"]
 
 
+def _native_views(local, previous, close, start, path):
+    # A native binding is authoritative, including an explicit failed publication.
+    # Never fall through to an old review if the bound document has been lost.
+    entry = receipt(local, previous)["paired"]
+    if (not isinstance(entry, dict) or entry.get("schema") != "paired-close-v1"
+            or entry.get("state") not in ("ok", "partial")
+            or entry.get("path") != path.relative_to(local.parent).as_posix()):
+        raise ValueError("missing or failed native paired publication")
+    doc = _bound_doc(path, entry.get("sha256"), "native paired report")
+    if (doc.get("schema") != entry["schema"] or doc.get("close") != close.strftime("%H:%M")
+            or not isinstance(doc.get("ledger_sha256"), str)
+            or not re.fullmatch("[a-f0-9]{64}", doc["ledger_sha256"])):
+        raise ValueError("wrong native paired schema, ledger or calendar")
+    arms = _closing_view(doc.get("day"), doc.get("slot"), doc.get("observed"), doc.get("arms"), previous, start)
+    slots = SLOTS[:7] if close == time(13) else SLOTS
+    for field in ("verified_slots", "missing_slots", "partial_slots"):
+        values = doc.get(field)
+        if not isinstance(values, list) or values != [s for s in slots if s in values]:
+            raise ValueError("invalid paired slot inventory")
+    verified, missing, partial = (doc[k] for k in ("verified_slots", "missing_slots", "partial_slots"))
+    sources = doc.get("sources")
+    if (set(arms) != set(ARMS) or not verified or verified[-1] != slots[-1]
+            or missing != [s for s in slots if s not in verified] or not set(partial) <= set(verified)
+            or not isinstance(sources, dict) or len(sources) != len(verified)
+            or not isinstance(doc.get("gaps"), dict)):
+        raise ValueError("incomplete paired observation inventory")
+    if (type(entry.get("verified")) is not int or entry["verified"] != len(verified)
+            or any(entry.get(k) != doc[k] for k in ("slot", "observed", "close", "partial_slots", "missing_slots"))):
+        raise ValueError("inconsistent native paired manifest")
+    for slot in verified:
+        due = datetime.combine(previous, time.fromisoformat(slot), ET)
+        raw, raw_partial = _source_result(local, sources, previous, due)
+        if raw_partial != (slot in partial):
+            raise ValueError("inconsistent paired source status")
+    # The final verified slot is the calendar close. Reject JSON true vs 1, etc.
+    actual = [raw["arms"], raw.get("gaps")]
+    if json.dumps(actual, sort_keys=True, allow_nan=False) != json.dumps([arms, doc["gaps"]], sort_keys=True, allow_nan=False):
+        raise ValueError("paired report differs from raw observation")
+    if bool(partial or missing) != (entry["state"] == "partial"):
+        raise ValueError("inconsistent paired coverage")
+    return arms, raw_partial, bool(missing or set(partial) - {slots[-1]})
+
+
 def paired_puts(local, previous, close):
     """Return verified short strikes per arm and explicit issues for unresolved exposure."""
     path = local / "stock-audit" / ("close-" + previous.strftime("%Y%m%d")) / "pair-status.json"
     start = datetime.combine(previous, time(13, 5) if close == time(13) else time(15, 30), ET)
     try:
+        manifest = local / "stock-windows" / str(previous) / "audit_close/receipt.json"
+        native = manifest.is_file() and "paired" in read(manifest)
+        if not native and not path.exists():
+            # Historical reviews sometimes saved a complete status only in the review directory.
+            path = local / "stock-audit" / previous.strftime("close-review-%Y%m%d") / "pair-status.json"
         if path.resolve() != path.absolute():
             raise ValueError("paired status path redirected")
         have_status = path.exists()
-        doc = read(path) if have_status else {}
+        doc = read(path) if have_status and not native else {}
         if not isinstance(doc, dict):
             raise ValueError("closing report is not an object")
         views = []
-        partial = False
+        partial = intraday = False
+        if native:
+            arms, partial, intraday = _native_views(local, previous, close, start, path)
+            views.append(arms)
+        elif "schema" in doc:
+            raise ValueError("unbound paired report schema")
         if "last" in doc or "report_day" in doc:
             last = doc.get("last")
             if doc.get("report_day") != str(previous) or not isinstance(last, dict):
@@ -198,16 +258,18 @@ def paired_puts(local, previous, close):
             partial = partial or raw_partial
         if have_status and not views:
             raise ValueError("unrecognized closing report format")
-        review = _review_arms(local, previous, start, have_status)
+        review = None if native else _review_arms(local, previous, start, have_status)
         if review is not None:
             raw_arms, raw_partial = review
             views.append(raw_arms)
             partial = partial or raw_partial
-    except (ValueError, OSError, OverflowError) as exc:
+    except (ValueError, OSError, OverflowError, TypeError, KeyError, AttributeError) as exc:
         reason = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
         return {}, ["paired shadow positions unavailable: " + reason]
 
     issues = ["paired shadow: unresolved gaps in final observation"] if partial else []
+    if intraday:
+        issues.append("paired shadow: missing or partial intraday observations")
     if any(set(view) - set(ARMS) for view in views):
         issues.append("paired shadow: unknown additional arm")
     positions = {}
@@ -221,3 +283,18 @@ def paired_puts(local, previous, close):
         except ValueError as error:
             issues.append("paired shadow " + arm + ": " + str(error))
     return positions, issues
+
+
+def coverage(positions, issues):
+    """Keep coverage explicit, including verified flat arms and symbols without a trade."""
+    status = "verified"
+    if issues:
+        status = "unavailable" if any("positions unavailable" in s for s in issues) else "partial"
+    return dict(status=status, arms=positions, issues=issues)
+
+
+def readback(local, day, close):
+    if close not in (time(13), time(16)):
+        raise ValueError("unrecognized close")
+    positions, issues = paired_puts(local, day, close)
+    return dict(day=str(day), close=close.strftime("%H:%M"), **coverage(positions, issues))
